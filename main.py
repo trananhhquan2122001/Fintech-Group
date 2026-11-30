@@ -1,8 +1,8 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v24.2 (VN-INDEX NHIỀU NGUỒN DỰ PHÒNG)
+FINEX VN STOCK DATABASE CRAWLER - v24.3 (CHỈ 120 MÃ HOSE + VN-INDEX)
 ================================================================================
-Changelog v24.2 (universe 122 mã đã rà soát, loại UPCoM; VN-INDEX multi-provider):
-  ✅ UNIVERSE: 122 mã; mã ngoài danh sách bị loại trước khi lưu.
+Changelog v24.3 (đồng bộ đúng universe 120 mã HOSE của app; VN-INDEX multi-provider):
+  ✅ UNIVERSE: đúng 120 mã HOSE; DP3 và PSD (HNX), cùng mọi mã ngoài danh sách, bị loại trước khi lưu.
   ✅ VN-INDEX: Yahoo → TCBS legacy public + TCBS OpenAPI (nếu có TCBS_API_KEY) → VNDirect finfo (2 host) → VNDirect dchart; chỉ nhận tối thiểu 20 phiên OHLC hợp lệ.
   ✅ GIỮ NGUYÊN v19.0: cổng dịch duy nhất force_vietnamese_label() 5 chốt
      (_accumulate, nguồn cào, Tầng 2, trước ghi file, trước upsert); fix_yfinance_typos
@@ -24,7 +24,7 @@ Changelog v24.2 (universe 122 mã đã rà soát, loại UPCoM; VN-INDEX multi-p
   ✅ 🆕 CỔNG VÀO CHẶN MỌI EXCEPTION -> workflow luôn exit 0; emergency backup nếu crash.
   ✅ CHỈ LƯU ĐÚNG 2 FILE: data/vietnam_stock_database_tong_hop.csv + .parquet
      (coverage report chỉ chạy khi env COVERAGE_REPORT=true).
-  ✅ GIỮ NGUYÊN: SKIP_VNDIRECT=true, quý yfinance 8 luồng, không lấy chỉ số ^UPCOM, 122 mã sau rà soát,
+  ✅ GIỮ NGUYÊN: SKIP_VNDIRECT=true, quý yfinance 8 luồng, chỉ lấy BCTC HSX, không lấy chỉ số ^UPCOM,
      BƯỚC 0->8, emergency save, dọn file tạm, purge Supabase dòng 0/rỗng/rác/Anh.
 ================================================================================
 """
@@ -839,35 +839,43 @@ def load_daily_stock_data():
     except Exception: return pd.DataFrame()
 
 # ==========================================
-# 3. DANH SÁCH 122 MÃ & THÔNG TIN DOANH NGHIỆP (GIỮ NGUYÊN 100%)
+# 3. DANH SÁCH DUY NHẤT 120 MÃ HOSE — KHỚP VỚI APP
 # ==========================================
-def load_122_master_tickers():
-
-    # Curated universe excludes UPCoM; it may include verified HOSE and HNX symbols.
-
-    raw_tickers = [
+HOSE_TICKERS_120 = (
         'ACB', 'AGR', 'ANV', 'BAF', 'BCM', 'BFC', 'BID', 'BMI', 'BMP', 'BSI',
         'BSR', 'BVH', 'BWE', 'CII', 'CMG', 'CTD', 'CTG', 'CTI', 'CTR', 'CTS',
-        'DBC', 'DCM', 'DGC', 'DGW', 'DHC', 'DIG', 'DP3', 'DPM', 'DPR', 'DSE',
+        'DBC', 'DCM', 'DGC', 'DGW', 'DHC', 'DIG', 'DPM', 'DPR', 'DSE',
         'DXG', 'EIB', 'EVF', 'FPT', 'FRT', 'FTS', 'GAS', 'GEE', 'GEX',
         'GMD', 'GVR', 'HAG', 'HCM', 'HDB', 'HDC', 'HDG', 'HHV', 'HPG', 'HSG',
         'HT1', 'HVN', 'IJC', 'KBC', 'KDC', 'KDH', 'LPB', 'LSS', 'MBB', 'MCH',
         'MSB', 'MSN', 'MWG', 'NAB', 'NKG', 'NLG', 'NT2', 'NVL', 'OCB', 'PAN',
-        'PC1', 'PDR', 'PET', 'PHR', 'PLX', 'POW', 'PSD', 'PVD', 'PVT', 'REE',
+        'PC1', 'PDR', 'PET', 'PHR', 'PLX', 'POW', 'PVD', 'PVT', 'REE',
         'SAB', 'SBA', 'SBT', 'SHB', 'SIP', 'SJD', 'SJS', 'SSB', 'SSI', 'STB',
         'SZC', 'TAL', 'TCB', 'TCH', 'TCM', 'TCX', 'TDC', 'TDM', 'TMP', 'TPB',
         'TTA', 'TV2', 'VCB', 'VCG', 'VCI', 'VCK', 'VGC', 'VHC', 'VHM', 'VIB',
         'VIC', 'VIX', 'VJC', 'VND', 'VNM', 'VPB', 'VPI', 'VPL', 'VPX', 'VRE',
         'VSC', 'VSH', 'VTP'
-    ]
-    # Loại L18 và PNJ; danh sách crawler hiện tại vốn đã không có hai mã này.
-    raw_tickers = [ticker for ticker in raw_tickers if ticker not in {"L18", "PNJ"}]
-    if len(raw_tickers) != 122 or len(set(raw_tickers)) != 122:
-        raise ValueError(f"Danh sách mã phải có đúng 122 mã duy nhất, hiện có {len(raw_tickers)} mã / {len(set(raw_tickers))} mã duy nhất.")
-    return {t.strip().upper(): "HOSE_OR_OTHER"
-            for t in raw_tickers if t.strip()}
+)
+HOSE_TICKER_SET = frozenset(HOSE_TICKERS_120)
+ALLOWED_INDEX_TICKERS = frozenset({"VN-INDEX"})
+
+if len(HOSE_TICKERS_120) != 120 or len(HOSE_TICKER_SET) != 120:
+    raise ValueError(
+        f"Universe HOSE cần đúng 120 mã duy nhất; nhận {len(HOSE_TICKERS_120)} / {len(HOSE_TICKER_SET)}"
+    )
+if HOSE_TICKER_SET.intersection({"L18", "PNJ", "LHC", "DP3", "PSD"}):
+    raise ValueError("Phát hiện mã đã loại hoặc mã HNX trong danh sách HOSE.")
+
+
+def load_120_hose_tickers():
+    """Danh mục nguồn duy nhất: 120 mã HOSE, không chứa HNX/UPCoM."""
+    return {ticker: "HOSE" for ticker in HOSE_TICKERS_120}
+
 
 def get_company_profile(symbol):
+    symbol = str(symbol or "").strip().upper()
+    if symbol not in HOSE_TICKER_SET:
+        return symbol or "N/A", "Khác"
     tech_list = ["FPT", "CMG", "VTP", "ICT", "ELC", "CTR", "VGI", "VNZ", "FOX", "FOC", "VTK", "MFS", "VEC"]
     bank_list = ["VCB","BID","TCB","MBB","ACB","CTG","VPB","STB","SHB","HDB","LPB","MSB","OCB","NAB","SSB","EIB","TPB","ABB","BAB"]
     securities_list = ["SSI","VCI","HCM","VND","SHS","MBS","FTS","BSI","CTS","VIX","VDS","ORS","AGR","DSE","BVS","EVF","IPA","EVS","HBS","PSI","WSS","F88"]
@@ -2131,7 +2139,8 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
     records = []
     statements = {"balance_sheet": "Bảng cân đối kế toán", "income_statement": "Báo cáo kết quả kinh doanh", "cash_flow": "Báo cáo lưu chuyển tiền tệ"}
     target_symbols = set(ticker_market_map.keys())
-    for exchange in ["HSX", "HNX"]:
+    # Universe crawler chỉ gồm HOSE; không quét nguồn BCTC HNX.
+    for exchange in ["HSX"]:
         for stmt_key, stmt_name in statements.items():
             try:
                 print(f"  📥 Đang tải {stmt_name} cho sàn {exchange}...")
@@ -2170,7 +2179,8 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
 # ==========================================
 def process_single_ticker(symbol, category):
     recs = []
-    suffixes = ['.HN', '.VN'] if category == 'HNX' else ['.VN']
+    # Universe HOSE: chỉ dùng hậu tố Yahoo Finance của HOSE.
+    suffixes = ['.VN']
     for suffix in suffixes:
         try:
             ticker = yf.Ticker(f"{symbol}{suffix}", session=session)
@@ -2206,7 +2216,8 @@ QUARTER_MIN_PERIODS = 4
 def fetch_yf_quarter_single(symbol, category=None):
     recs = []
     t0 = time.monotonic()
-    suffixes = ['.HN', '.VN'] if category == 'HNX' else ['.VN']
+    # Universe HOSE: không thử mã HNX.
+    suffixes = ['.VN']
     for suffix in suffixes:
         try:
             ticker = yf.Ticker(f"{symbol}{suffix}")
@@ -2512,13 +2523,15 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.1 (HỢP NHẤT: SẠCH ANH + CHUẨN ĐƠN VỊ + CHỈ SỐ DẪN XUẤT)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.3 (120 MÃ HOSE + VN-INDEX)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
 
-    ticker_market_map = load_122_master_tickers()
-    print(f"  🏦 Universe theo dõi (không gồm UPCoM): {len(ticker_market_map)} mã.")
+    ticker_market_map = load_120_hose_tickers()
+    if set(ticker_market_map) != HOSE_TICKER_SET:
+        raise RuntimeError("Danh sách chạy và danh sách HOSE chuẩn không khớp.")
+    print(f"  🏦 Universe HOSE đồng bộ app: {len(ticker_market_map)}/120 mã.")
     all_master_records = []
 
     def _accumulate(recs, source):
@@ -2528,8 +2541,7 @@ def main():
         for r in recs:
             symbol = str(r.get('Mã chứng khoán') or '').strip().upper()
             report_type = str(r.get('Loại báo cáo') or '').lower()
-            is_market_index = 'chỉ số' in report_type
-            if symbol and symbol not in ticker_market_map and not is_market_index:
+            if symbol not in ticker_market_map and symbol not in ALLOWED_INDEX_TICKERS:
                 dropped_outside += 1
                 continue
             lab = force_vietnamese_label(r.get('Chỉ tiêu tiếng Việt'), r.get('Loại báo cáo'))
@@ -2539,7 +2551,7 @@ def main():
             r['Chỉ tiêu tiếng Việt'] = lab
             kept.append(r)
         if dropped_outside:
-            print(f"  🧹 [{source}] loại {dropped_outside:,} dòng ngoài universe 122 mã.")
+            print(f"  🧹 [{source}] loại {dropped_outside:,} dòng ngoài 120 mã HOSE / VN-INDEX.")
         if dropped:
             print(f"  🧹 [{source}] chặn {dropped:,} nhãn Anh/rác ngay khi nạp.")
         if not kept: return
@@ -2679,6 +2691,11 @@ def main():
 
     # CHỐT CUỐI: quét lại toàn bộ trước khi ghi file
     if not df_clean.empty:
+        df_clean['Mã chứng khoán'] = df_clean['Mã chứng khoán'].astype(str).str.strip().str.upper()
+        allowed_output = HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS
+        before_ticker_gate = len(df_clean)
+        df_clean = df_clean[df_clean['Mã chứng khoán'].isin(allowed_output)].copy()
+        print(f"  [Cổng mã cuối] Giữ {len(df_clean):,}/{before_ticker_gate:,} dòng thuộc 120 mã HOSE và VN-INDEX.")
         df_clean, n_sweep = sweep_labels(df_clean)
         df_clean = df_clean.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='first')
         print(f"  [Cổng cuối] Quét lại {len(df_clean):,} nhãn: loại thêm {n_sweep} nhãn Anh/rác sót.")
@@ -2714,7 +2731,8 @@ def main():
     print("=" * 62)
     print(f" 🎉 HOÀN TẤT! Tổng: {len(df_clean):,} dòng")
     if not df_clean.empty:
-        print(f" - Số mã: {df_clean['Mã chứng khoán'].nunique()}/122")
+        print(f" - Số mã cổ phiếu HOSE: {df_clean[df_clean['Mã chứng khoán'].isin(HOSE_TICKER_SET)]['Mã chứng khoán'].nunique()}/120")
+        print(f" - Có dữ liệu VN-INDEX: {'Có' if 'VN-INDEX' in set(df_clean['Mã chứng khoán']) else 'Không'}")
         for k, v in df_clean['Loại kỳ'].value_counts().items():
             print(f"     • {k}: {v:,}")
         en_left = int(df_clean['Chỉ tiêu tiếng Việt'].map(_looks_english).sum())
