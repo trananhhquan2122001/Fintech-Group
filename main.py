@@ -200,9 +200,10 @@ def _extract_pdf_pages(url: str, requested_page: object = "") -> list[tuple[int,
 def _manifest_rows(path: str) -> pd.DataFrame:
     columns = ["ticker", "period", "statement_type", "scope", "unit", "url", "page", "enabled"]
     if not os.path.isfile(path):
-        return pd.DataFrame(columns=columns)
+        return pd.DataFrame(columns=columns + ["statement_type_norm"])
     frame = pd.read_csv(path, dtype=str, keep_default_na=False)
-    frame.columns = [str(col).replace("\ufeff", "").strip() for col in frame.columns]
+    frame.columns = [str(col).replace("\ufeff", "").strip().lower() for col in frame.columns]
+    frame = frame.loc[:, ~frame.columns.duplicated()].copy()
     for col in columns:
         if col not in frame:
             frame[col] = ""
@@ -258,10 +259,30 @@ def reconcile_with_official_filings(df: pd.DataFrame, manifest_path: str | None 
     bctc_mask = out["Loại báo cáo"].astype(str).str.contains(_BCTC_RE, na=False)
     if not bctc_mask.any():
         return out
-
-    manifest_lookup: dict[tuple[str, str, str], pd.DataFrame] = {}
-    for key, group in manifest.groupby(["ticker", "period", "statement_type_norm"], sort=False):
-        manifest_lookup[tuple(key)] = group
+    # Be defensive against malformed/old CSV schemas. A bad manifest must never
+    # stop the full market-data crawl; in that case all BCTC rows remain unverified.
+    if "statement_type_norm" not in manifest.columns and "statement_type" in manifest.columns:
+        manifest["statement_type_norm"] = manifest["statement_type"].map(_norm)
+    manifest_required = {"ticker", "period", "statement_type_norm", "url", "unit", "page", "scope"}
+    if not manifest_required.issubset(manifest.columns):
+        missing = sorted(manifest_required.difference(manifest.columns))
+        print(f"  ⚠️ [BCTC gốc] Manifest thiếu cột {missing}; bỏ qua đối chiếu, tiếp tục lưu dữ liệu.")
+        out.loc[bctc_mask, "Trạng thái kiểm tra"] = out.loc[bctc_mask, "Trạng thái kiểm tra"].map(
+            lambda value: _append_note(value, "Chưa đối chiếu báo cáo gốc: manifest không hợp lệ")
+        )
+        return out
+    manifest = manifest.loc[:, ~manifest.columns.duplicated()].copy()
+    # Build the index row-by-row instead of DataFrame.groupby: malformed or
+    # duplicated CSV headers in a deployed manifest must not raise KeyError.
+    manifest_lookup: dict[tuple[str, str, str], list[pd.Series]] = {}
+    for _, manifest_row in manifest.iterrows():
+        key = (
+            str(manifest_row.get("ticker", "")).strip().upper(),
+            _canonical_period(manifest_row.get("period", "")),
+            _norm(manifest_row.get("statement_type_norm", manifest_row.get("statement_type", ""))),
+        )
+        if all(key):
+            manifest_lookup.setdefault(key, []).append(manifest_row)
     bctc_indexes = list(out.index[bctc_mask])
     row_keys = {}
     for idx in bctc_indexes:
@@ -304,7 +325,7 @@ def reconcile_with_official_filings(df: pd.DataFrame, manifest_path: str | None 
             continue
         best_status = None
         best_note = None
-        for _, doc in candidates.iterrows():
+        for doc in candidates:
             pages_or_error = docs.get(doc["url"])
             if isinstance(pages_or_error, Exception) or not pages_or_error:
                 best_status, best_note = "unreadable", "Không đọc được PDF gốc"
