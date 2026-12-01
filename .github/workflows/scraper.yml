@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v22.1 (MULTI-SOURCE VN-INDEX + FIX cloudscraper + HEAD~1 + pandas 3)
+# Financial Data Scraper Pipeline — v22.2 (AUTO RUN 00:17 VIETNAM TIME)
 # ============================================================================
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
@@ -9,17 +9,19 @@
 # ✅ FIX 5: vũ trụ mã lấy trực tiếp từ main.py; quality gate động 95% (122 mã -> tính tự động từ danh sách main.py), báo rõ mã thiếu
 # ✅ VN-INDEX: xác thực tối thiểu 20 phiên OHLC thật, không commit nếu dữ liệu quá cũ hoặc thiếu cột.
 # ✅ Giữ nguyên: bỏ VNDirect BCTC, quét Quý đa luồng, clean/verify, HF + Supabase
+# ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
+# ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
 # ============================================================================
 name: Financial Data Scraper Pipeline
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 17 * * *'   # 00:00 giờ Việt Nam (UTC+7)
+    - cron: '17 17 * * *'   # 00:17 giờ Việt Nam (UTC+7)
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
