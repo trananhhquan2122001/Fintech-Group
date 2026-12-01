@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v22.4 (HOSE + CSV SIZE SAFE, 00:17 VIETNAM TIME)
+# Financial Data Scraper Pipeline — v22.5 (SUPABASE PAYLOAD + DIAGNOSTICS)
 # ============================================================================
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
@@ -13,6 +13,7 @@
 # ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
 # ✅ Đọc danh mục từ raw_tickers (bản cũ) hoặc HOSE_TICKERS_120 (crawler v24.4/v24.5).
 # ✅ Parquet giữ đủ provenance; CSV rút gọn cột audit nếu gần chạm giới hạn GitHub 99 MiB.
+# ✅ Supabase chỉ nhận 9 cột schema chuẩn; lỗi API cố định in mã/chi tiết và dừng ngay, không retry hàng nghìn batch.
 # ============================================================================
 name: Financial Data Scraper Pipeline
 
@@ -657,7 +658,11 @@ jobs:
               'Loại báo cáo': 'report_type', 'Loại kỳ': 'period_type', 'Năm': 'year',
               'Ngày kỳ': 'report_date', 'Chỉ tiêu tiếng Việt': 'item_vn', 'Giá trị': 'value'
           }
-          df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
+          missing_columns = [column for column in col_map if column not in df.columns]
+          if missing_columns:
+              raise RuntimeError(f'CSV thiếu cột cần cho Supabase: {missing_columns}')
+          # CSV v24.4+ có thêm provenance; chỉ gửi đúng cột đã tồn tại trong schema bảng.
+          df = df[list(col_map.keys())].rename(columns=col_map)
           df = df.dropna(subset=['ticker', 'value'])
           df['ticker'] = df['ticker'].astype(str).str.strip().str.upper()
           df = df[df['ticker'] != 'NAN']
@@ -714,15 +719,24 @@ jobs:
                       attempt += 1
                       if is_net(e):
                           new_client()
+                      if type(e).__name__ in ('APIError', 'PostgrestAPIError'):
+                          code = getattr(e, 'code', None)
+                          message = getattr(e, 'message', None) or str(e)
+                          details = getattr(e, 'details', None)
+                          hint = getattr(e, 'hint', None)
+                          print(f'  ❌ Supabase từ chối batch {i}: code={code} | message={message} | details={details} | hint={hint}')
+                          raise RuntimeError('Lỗi API/schema/quyền Supabase; đã dừng để tránh retry toàn bộ dataset.') from e
                       if attempt >= MAX_ATTEMPT:
-                          print(f'  ❌ Batch {i} lỗi vĩnh viễn: {type(e).__name__} (bỏ qua, lần sau đẩy lại)')
+                          print(f'  ❌ Batch {i} thất bại sau {MAX_ATTEMPT} lần: {type(e).__name__}: {e}')
                           failed += len(batch)
-                          break
+                          raise RuntimeError(f'Supabase sync chưa hoàn tất; lỗi tại batch {i}, {failed:,} dòng chưa ghi.') from e
                       wait = min(2 ** attempt, 15) + random.uniform(0, 1)
                       print(f'  ⚠️ Batch {i} lỗi lần {attempt}/{MAX_ATTEMPT}, retry sau {wait:.1f}s')
                       time.sleep(wait)
 
           print(f'🎉 Supabase sync hoàn tất! Đẩy được {total-failed:,}/{total:,} (lỗi giữ lại: {failed:,})')
+          if failed:
+              raise RuntimeError(f'Supabase sync thiếu {failed:,} bản ghi; workflow không được báo thành công.')
           PYEOF
 
       # ==========================================
