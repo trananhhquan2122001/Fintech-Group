@@ -1,4 +1,4 @@
-"""a
+"""
 FINEX VN STOCK DATABASE CRAWLER - v24.8 (OFFICIAL FILING RECONCILIATION)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
@@ -65,7 +65,292 @@ import pandas as pd
 import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
-from official_filing_reconcile import reconcile_with_official_filings
+from urllib.parse import urlparse
+
+# --- Bộ đối chiếu BCTC gốc gộp trong main.py để chạy độc lập ---
+MANIFEST_DEFAULT = os.environ.get(
+    "FINEX_OFFICIAL_FILINGS_MANIFEST", "config/official_filings_manifest.csv"
+)
+MAX_PDF_BYTES = 32 * 1024 * 1024
+REQUEST_TIMEOUT = (10, 45)
+RELATIVE_TOLERANCE = Decimal("0.005")
+ABSOLUTE_TOLERANCE_VND = Decimal("1")
+_BCTC_RE = re.compile(r"bảng cân đối|báo cáo kết quả|báo cáo lưu chuyển", re.I)
+_NUMBER_RE = re.compile(r"(?<![\w])\(?-?\d[\d., ]*\)?(?![\w])")
+
+_LABEL_ALIASES = {
+    "tổng cộng tài sản": ("tổng cộng tài sản", "tổng tài sản", "total assets"),
+    "tổng tài sản": ("tổng cộng tài sản", "tổng tài sản", "total assets"),
+    "tổng nợ phải trả": ("tổng nợ phải trả", "nợ phải trả", "total liabilities"),
+    "nợ phải trả": ("tổng nợ phải trả", "nợ phải trả", "total liabilities"),
+    "vốn chủ sở hữu": ("vốn chủ sở hữu", "tổng vốn chủ sở hữu", "total equity"),
+    "tổng vốn chủ sở hữu": ("vốn chủ sở hữu", "tổng vốn chủ sở hữu", "total equity"),
+    "tổng cộng nguồn vốn": ("tổng cộng nguồn vốn", "tổng nợ phải trả và vốn chủ sở hữu", "total liabilities and equity"),
+    "cho vay khách hàng": ("cho vay khách hàng", "dư nợ cho vay khách hàng", "loans and advances to customers"),
+    "tiền gửi của khách hàng": ("tiền gửi của khách hàng", "tiền gửi khách hàng", "customer deposits"),
+    "doanh thu thuần": ("doanh thu thuần", "doanh thu bán hàng và cung cấp dịch vụ", "net revenue"),
+    "lợi nhuận sau thuế": ("lợi nhuận sau thuế", "lợi nhuận thuần sau thuế", "profit after tax"),
+    "lưu chuyển tiền thuần từ hoạt động kinh doanh": (
+        "lưu chuyển tiền thuần từ hoạt động kinh doanh",
+        "lưu chuyển tiền tệ thuần từ hoạt động kinh doanh",
+        "net cash flows from operating activities",
+    ),
+}
+
+
+def _norm(text: object) -> str:
+    raw = unicodedata.normalize("NFD", str(text or ""))
+    raw = "".join(ch for ch in raw if unicodedata.category(ch) != "Mn")
+    raw = raw.replace("đ", "d").replace("Đ", "D").lower()
+    return re.sub(r"[^a-z0-9]+", " ", raw).strip()
+
+
+def _canonical_period(value: object) -> str:
+    text = str(value or "").strip()
+    q = re.fullmatch(r"(\d{4})-Q([1-4])", text, re.I)
+    if q:
+        return f"{q.group(1)}-{('03-31', '06-30', '09-30', '12-31')[int(q.group(2))-1]}"
+    d = re.match(r"(\d{4}-\d{2}-\d{2})", text)
+    return d.group(1) if d else text
+
+
+def _parse_number(raw: str) -> Decimal | None:
+    text = raw.strip().replace(" ", "")
+    negative = text.startswith("(") and text.endswith(")")
+    text = text.strip("()")
+    if text.startswith("-"):
+        negative = not negative
+        text = text[1:]
+    if not text or not re.search(r"\d", text):
+        return None
+    if "." in text and "," in text:
+        decimal_sep = "." if text.rfind(".") > text.rfind(",") else ","
+        group_sep = "," if decimal_sep == "." else "."
+        text = text.replace(group_sep, "").replace(decimal_sep, ".")
+    else:
+        sep = "." if "." in text else "," if "," in text else None
+        if sep:
+            parts = text.split(sep)
+            # Vietnamese financial statements use dot grouping. A single
+            # 1-2 digit suffix is treated as a real decimal; 3-digit groups
+            # are thousands separators.
+            if len(parts) > 2 or all(len(part) == 3 for part in parts[1:]):
+                text = "".join(parts)
+            else:
+                text = ".".join(parts)
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not value.is_finite():
+        return None
+    return -value if negative else value
+
+
+def _unit_multiplier(unit: object, text: str) -> Decimal | None:
+    key = _norm(unit)
+    explicit = {
+        "vnd": Decimal(1), "dong": Decimal(1), "dong viet nam": Decimal(1),
+        "thousand vnd": Decimal(1000), "nghin vnd": Decimal(1000), "nghin dong": Decimal(1000),
+        "million vnd": Decimal(1000000), "trieu vnd": Decimal(1000000), "trieu dong": Decimal(1000000),
+        "billion vnd": Decimal(1000000000), "ty vnd": Decimal(1000000000), "ty dong": Decimal(1000000000),
+    }
+    if key in explicit:
+        return explicit[key]
+    page_key = _norm(text)
+    found = set()
+    if "trieu dong" in page_key or "trieu vnd" in page_key:
+        found.add(Decimal(1000000))
+    if "nghin dong" in page_key or "nghin vnd" in page_key:
+        found.add(Decimal(1000))
+    if "ty dong" in page_key or "ty vnd" in page_key:
+        found.add(Decimal(1000000000))
+    # Never guess the unit from the size of the number.
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _extract_pdf_pages(url: str, requested_page: object = "") -> list[tuple[int, str]]:
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError("URL báo cáo gốc phải dùng HTTPS")
+    with requests.get(url, timeout=REQUEST_TIMEOUT, stream=True, headers={"User-Agent": "FINEX-Official-Filing-Audit/1.0"}) as response:
+        response.raise_for_status()
+        chunks, size = [], 0
+        for chunk in response.iter_content(1024 * 128):
+            if not chunk:
+                continue
+            size += len(chunk)
+            if size > MAX_PDF_BYTES:
+                raise ValueError(f"PDF vượt giới hạn {MAX_PDF_BYTES // (1024*1024)} MB")
+            chunks.append(chunk)
+    import fitz
+    document = fitz.open(stream=b"".join(chunks), filetype="pdf")
+    page_filter = None
+    if str(requested_page or "").strip():
+        page_filter = {int(part.strip()) - 1 for part in str(requested_page).split(";") if part.strip().isdigit()}
+    pages = []
+    for page_no, page in enumerate(document):
+        if page_filter is not None and page_no not in page_filter:
+            continue
+        pages.append((page_no + 1, page.get_text("text", sort=True)))
+    document.close()
+    return pages
+
+
+def _manifest_rows(path: str) -> pd.DataFrame:
+    columns = ["ticker", "period", "statement_type", "scope", "unit", "url", "page", "enabled"]
+    if not os.path.isfile(path):
+        return pd.DataFrame(columns=columns)
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    frame.columns = [str(col).replace("\ufeff", "").strip() for col in frame.columns]
+    for col in columns:
+        if col not in frame:
+            frame[col] = ""
+    frame["ticker"] = frame["ticker"].str.strip().str.upper()
+    frame["period"] = frame["period"].map(_canonical_period)
+    frame["statement_type_norm"] = frame["statement_type"].map(_norm)
+    frame = frame[frame["enabled"].str.strip().str.lower().isin({"1", "true", "yes", "y"})]
+    frame = frame[frame["url"].str.strip().ne("")]
+    return frame
+
+
+def _line_values_for_label(pages: list[tuple[int, str]], label: str) -> list[tuple[int, str, list[Decimal]]]:
+    target = _norm(label)
+    aliases = _LABEL_ALIASES.get(target, (str(label),))
+    aliases_norm = tuple(_norm(alias) for alias in aliases if _norm(alias))
+    matches = []
+    for page_no, page_text in pages:
+        for line in page_text.splitlines():
+            line_norm = _norm(line)
+            if not line_norm or not any(alias in line_norm for alias in aliases_norm):
+                continue
+            numbers = []
+            for token in _NUMBER_RE.findall(line):
+                parsed = _parse_number(token)
+                if parsed is not None:
+                    numbers.append(parsed)
+            if numbers:
+                matches.append((page_no, line.strip(), numbers))
+    return matches
+
+
+def _append_note(old: object, note: str) -> str:
+    current = str(old or "").strip()
+    if note in current:
+        return current
+    return f"{current}; {note}" if current else note
+
+
+def reconcile_with_official_filings(df: pd.DataFrame, manifest_path: str | None = None) -> pd.DataFrame:
+    """Compare BCTC rows to configured official PDFs and attach an audit status.
+
+    Rows without an official filing mapping are explicitly left unverified.
+    The routine does not replace source values or silently rescale them.
+    """
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    for col in ("Nguồn đối chiếu", "Trạng thái kiểm tra", "Số nguồn đối chiếu"):
+        if col not in out:
+            out[col] = "" if col != "Số nguồn đối chiếu" else 0
+    path = manifest_path or MANIFEST_DEFAULT
+    manifest = _manifest_rows(path)
+    bctc_mask = out["Loại báo cáo"].astype(str).str.contains(_BCTC_RE, na=False)
+    if not bctc_mask.any():
+        return out
+
+    manifest_lookup: dict[tuple[str, str, str], pd.DataFrame] = {}
+    for key, group in manifest.groupby(["ticker", "period", "statement_type_norm"], sort=False):
+        manifest_lookup[tuple(key)] = group
+    bctc_indexes = list(out.index[bctc_mask])
+    row_keys = {}
+    for idx in bctc_indexes:
+        row = out.loc[idx]
+        key = (
+            str(row.get("Mã chứng khoán", "")).strip().upper(),
+            _canonical_period(row.get("Ngày kỳ", "")),
+            _norm(row.get("Loại báo cáo", "")),
+        )
+        row_keys[idx] = key
+    configured_indexes = [idx for idx, key in row_keys.items() if key in manifest_lookup]
+    no_config_indexes = [idx for idx, key in row_keys.items() if key not in manifest_lookup]
+    for idx in no_config_indexes:
+        row = out.loc[idx]
+        out.at[idx, "Trạng thái kiểm tra"] = _append_note(row.get("Trạng thái kiểm tra"), "Chưa đối chiếu báo cáo gốc")
+    no_config = len(no_config_indexes)
+    print(f"  🧾 [BCTC gốc] {len(manifest):,} tài liệu trong manifest; {no_config:,} dòng chưa có tài liệu gốc cấu hình.")
+    if manifest.empty:
+        return out
+
+    # Download each distinct official document once per run.
+    docs: dict[str, list[tuple[int, str]] | Exception] = {}
+    for url in manifest["url"].drop_duplicates():
+        try:
+            doc_rows = manifest[manifest["url"].eq(url)]
+            pages = _extract_pdf_pages(url, ";".join(doc_rows["page"].dropna().unique().tolist()))
+            docs[url] = pages
+        except Exception as exc:
+            docs[url] = exc
+            print(f"  ⚠️ [BCTC gốc] Không tải/đọc được tài liệu {url}: {type(exc).__name__}: {str(exc)[:180]}")
+
+    totals = {"match": 0, "mismatch": 0, "ambiguous": 0, "unreadable": 0}
+    for idx in configured_indexes:
+        row = out.loc[idx]
+        candidates = manifest_lookup[row_keys[idx]]
+        try:
+            reported = Decimal(str(row.get("Giá trị", "")).replace(",", ""))
+        except InvalidOperation:
+            totals["unreadable"] += 1
+            continue
+        best_status = None
+        best_note = None
+        for _, doc in candidates.iterrows():
+            pages_or_error = docs.get(doc["url"])
+            if isinstance(pages_or_error, Exception) or not pages_or_error:
+                best_status, best_note = "unreadable", "Không đọc được PDF gốc"
+                continue
+            unit = str(doc.get("unit", "")).strip()
+            for page_no, page_text in pages_or_error:
+                multiplier = _unit_multiplier(unit, page_text)
+                if multiplier is None:
+                    continue
+                hits = _line_values_for_label([(page_no, page_text)], str(row.get("Chỉ tiêu tiếng Việt", "")))
+                if not hits:
+                    continue
+                official_values = [n * multiplier for _, _, numbers in hits for n in numbers]
+                matched_values = [v for v in official_values if abs(v - reported) <= max(ABSOLUTE_TOLERANCE_VND, abs(reported) * RELATIVE_TOLERANCE)]
+                source_tag = f"BCTC gốc {doc['url']} (trang {page_no}; đơn vị {unit or 'tự nhận diện'}; phạm vi {doc.get('scope') or 'chưa rõ'})"
+                if len(set(matched_values)) == 1:
+                    best_status = "match"
+                    best_note = source_tag
+                    break
+                if len(set(matched_values)) > 1:
+                    best_status = "ambiguous"
+                    best_note = "Nhiều số trong PDF cùng khớp; cần kiểm tra bảng/kỳ"
+                else:
+                    best_status = "mismatch"
+                    best_note = f"Lệch số với BCTC gốc {doc['url']} (trang {page_no}; kiểm tra kỳ/phạm vi/đơn vị)"
+            if best_status == "match":
+                break
+        if best_status is None:
+            best_status, best_note = "unreadable", "Có tài liệu nhưng chưa trích được dòng chỉ tiêu/đơn vị"
+        totals[best_status] = totals.get(best_status, 0) + 1
+        out.at[idx, "Nguồn đối chiếu"] = _append_note(row.get("Nguồn đối chiếu"), best_note or "")
+        out.at[idx, "Trạng thái kiểm tra"] = _append_note(row.get("Trạng thái kiểm tra"), {
+            "match": "Khớp số với BCTC gốc; phạm vi cần xác nhận",
+            "mismatch": "Lệch so với BCTC gốc; cần rà kỳ/phạm vi/đơn vị",
+            "ambiguous": "BCTC gốc có nhiều số khớp; cần rà tay",
+            "unreadable": "Chưa trích xuất xác nhận được từ BCTC gốc",
+        }[best_status])
+        if best_status == "match":
+            try:
+                out.at[idx, "Số nguồn đối chiếu"] = int(float(row.get("Số nguồn đối chiếu", 0) or 0)) + 1
+            except (TypeError, ValueError):
+                out.at[idx, "Số nguồn đối chiếu"] = 2
+    print("  🧾 [BCTC gốc] Đối chiếu: " + ", ".join(f"{key}={value:,}" for key, value in totals.items()))
+    return out
+# --- Kết thúc bộ đối chiếu BCTC gốc ---
+
 
 # ==============================================================================
 # 🛡️ BẮT SIGTERM (CHỐNG TREO) — GIỮ NGUYÊN
@@ -3124,6 +3409,7 @@ if __name__ == "__main__":
         except Exception:
             pass
         sys.exit(1)
+
 
 
 
