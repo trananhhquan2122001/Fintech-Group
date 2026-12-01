@@ -1,8 +1,11 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v24.2 (VN-INDEX NHIỀU NGUỒN DỰ PHÒNG)
+FINEX VN STOCK DATABASE CRAWLER - v24.4 (6 NGUỒN, 5 TẦNG KIỂM SOÁT)
 ================================================================================
-Changelog v24.2 (universe 122 mã đã rà soát, loại UPCoM; VN-INDEX multi-provider):
-  ✅ UNIVERSE: 122 mã; mã ngoài danh sách bị loại trước khi lưu.
+Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
+  ✅ 6 NGUỒN: Hugging Face mirror, vnfinancialdata, Yahoo Finance, TCBS, VNDirect, VPS.
+  ✅ 5 TẦNG: kiểm cấu trúc → chuẩn nhãn/đơn vị → kiểm giá trị/độ mới → đối chiếu nguồn → chốt lưu.
+  ✅ UNIVERSE: đúng 120 mã HOSE; mọi mã ngoài danh sách bị loại trước khi lưu.
+  ✅ Không chứa API key trong mã; Supabase ghi dữ liệu đã qua cổng chất lượng.
   ✅ VN-INDEX: Yahoo → TCBS legacy public + TCBS OpenAPI (nếu có TCBS_API_KEY) → VNDirect finfo (2 host) → VNDirect dchart; chỉ nhận tối thiểu 20 phiên OHLC hợp lệ.
   ✅ GIỮ NGUYÊN v19.0: cổng dịch duy nhất force_vietnamese_label() 5 chốt
      (_accumulate, nguồn cào, Tầng 2, trước ghi file, trước upsert); fix_yfinance_typos
@@ -21,10 +24,11 @@ Changelog v24.2 (universe 122 mã đã rà soát, loại UPCoM; VN-INDEX multi-p
      retry 6 lần backoff+jitter, TỰ TẠO CLIENT MỚI khi lỗi mạng, đổi client mỗi 40
      batch thành công, nghỉ 0.35s/batch, ClientOptions(postgrest_client_timeout=90).
      Batch chết KHÔNG giết job (lần chạy sau upsert lại toàn bộ nên tự bù).
-  ✅ 🆕 CỔNG VÀO CHẶN MỌI EXCEPTION -> workflow luôn exit 0; emergency backup nếu crash.
+  ✅ 🆕 Cổng kiểm định chất lượng chặn dữ liệu thiếu; lỗi nghiêm trọng trả exit khác 0,
+     lưu bản emergency riêng và không cho GitHub Actions công bố dữ liệu lỗi.
   ✅ CHỈ LƯU ĐÚNG 2 FILE: data/vietnam_stock_database_tong_hop.csv + .parquet
      (coverage report chỉ chạy khi env COVERAGE_REPORT=true).
-  ✅ GIỮ NGUYÊN: SKIP_VNDIRECT=true, quý yfinance 8 luồng, không lấy chỉ số ^UPCOM, 122 mã sau rà soát,
+  ✅ GIỮ NGUYÊN: SKIP_VNDIRECT=true, quý yfinance 8 luồng, chỉ lấy BCTC HSX, không lấy chỉ số ^UPCOM,
      BƯỚC 0->8, emergency save, dọn file tạm, purge Supabase dòng 0/rỗng/rác/Anh.
 ================================================================================
 """
@@ -43,7 +47,7 @@ import re
 import json
 import unicodedata
 import traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -456,7 +460,8 @@ def sweep_labels(df, label_col='Chỉ tiêu tiếng Việt', type_col='Loại b�
 # ==========================================
 # 2. API KEY & CÀI ĐẶT THƯ VIỆN (GIỮ NGUYÊN)
 # ==========================================
-os.environ["VNSTOCK_API_KEY"] = "vnstock_533590cc17b6737ceb7c9f147471f31f"
+# Không lưu khóa trong mã nguồn; khóa tùy chọn chỉ đọc từ GitHub Secrets / môi trường.
+VNSTOCK_API_KEY = os.environ.get("VNSTOCK_API_KEY", "").strip()
 
 try:
     import vnfinancialdata as vnf
@@ -510,9 +515,10 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
 SUPABASE_TABLE = os.environ.get("SUPABASE_TABLE", "finex_stock_master")
 SUPABASE_PRIORITY = os.environ.get("SUPABASE_PRIORITY", "low").lower()
-PUSH_TO_SUPABASE = os.environ.get("PUSH_TO_SUPABASE", "false").lower() == "true"
+PUSH_TO_SUPABASE = os.environ.get("PUSH_TO_SUPABASE", "true").lower() == "true"
+SUPABASE_STORE_PROVENANCE = os.environ.get("SUPABASE_STORE_PROVENANCE", "false").strip().lower() in ("1", "true", "yes", "y")
 SUPABASE_ON_CONFLICT = os.environ.get("SUPABASE_ON_CONFLICT", "ticker,report_type,period_type,report_date,item_vn")
-PURGE_SUPABASE_BAD = os.environ.get("PURGE_SUPABASE_BAD", "true").strip().lower() in ("1", "true", "yes", "y")
+PURGE_SUPABASE_BAD = os.environ.get("PURGE_SUPABASE_BAD", "false").strip().lower() in ("1", "true", "yes", "y")
 SKIP_VNDIRECT = os.environ.get("SKIP_VNDIRECT", "false").strip().lower() in ("1", "true", "yes", "y")
 COVERAGE_REPORT = os.environ.get("COVERAGE_REPORT", "false").strip().lower() in ("1", "true", "yes", "y")
 
@@ -542,11 +548,54 @@ VN_TO_EN_MAP = {
     'Giá trị': 'value'
 }
 EN_TO_VN_MAP = {v: k for k, v in VN_TO_EN_MAP.items()}
+PROVENANCE_TO_DB = {
+    "Nguồn dữ liệu": "source_name",
+    "Nguồn đối chiếu": "source_crosscheck",
+    "Thời điểm cào UTC": "retrieved_at_utc",
+    "Trạng thái kiểm tra": "quality_status",
+    "Số nguồn đối chiếu": "source_count",
+}
 
 PRIORITY_MAP = {
-    'SUPABASE_HIGH': 0, 'DAILY': 1, 'VNDIRECT_BCTC': 2, 'VN_FINANCIAL': 2,
-    'INDICES': 2, 'YF_QUARTER': 3, 'YFINANCE': 3, 'VNDIRECT': 3, 'VPS': 3, 'SUPABASE': 4,
+    'OFFICIAL_FILING': 0, 'VNDIRECT_BCTC': 10, 'VN_FINANCIAL': 10,
+    'INDICES': 15, 'YF_QUARTER': 20, 'YFINANCE': 20, 'VNDIRECT': 20,
+    'VPS': 30, 'DAILY': 70, 'SUPABASE_HIGH': 90, 'SUPABASE': 90,
 }
+
+UPSTREAM_SOURCES = (
+    "Hugging Face FINEX mirror",
+    "vnfinancialdata financial statements",
+    "Yahoo Finance via yfinance",
+    "TCBS market data",
+    "VNDirect Finfo/DChart",
+    "VPS market-data endpoint",
+)
+# Six upstream integrations; the two Hugging Face-hosted datasets are not treated
+# as two fully independent confirmations. Supabase is a destination/legacy fallback.
+SOURCE_REGISTRY = {
+    "DAILY": "Hugging Face · FINEX daily mirror",
+    "VN_FINANCIAL": "vnfinancialdata · HSX financial statements",
+    "YFINANCE": "Yahoo Finance via yfinance",
+    "YF_QUARTER": "Yahoo Finance via yfinance",
+    "INDICES": "Yahoo Finance / TCBS / VNDirect",
+    "TCBS": "TCBS OpenAPI or legacy market endpoint",
+    "VNDIRECT": "VNDirect Finfo/DChart",
+    "VNDIRECT_BCTC": "VNDirect Finfo financial statements",
+    "VPS": "VPS market-data endpoint",
+    "SUPABASE": "Supabase legacy snapshot",
+    "SUPABASE_HIGH": "Supabase legacy snapshot",
+    "DERIVED": "FINEX derived formula",
+}
+PROVENANCE_COLUMNS = [
+    "Nguồn dữ liệu", "Nguồn đối chiếu", "Thời điểm cào UTC",
+    "Trạng thái kiểm tra", "Số nguồn đối chiếu",
+]
+OUTPUT_COLUMNS = STANDARD_COLUMNS + PROVENANCE_COLUMNS
+CROSS_SOURCE_RELATIVE_TOLERANCE = float(os.environ.get("CROSS_SOURCE_RELATIVE_TOLERANCE", "0.10"))
+REALTIME_MAX_AGE_DAYS = int(os.environ.get("REALTIME_MAX_AGE_DAYS", "10"))
+MIN_TICKER_COVERAGE_RATIO = float(os.environ.get("MIN_TICKER_COVERAGE_RATIO", "0.85"))
+MIN_CLEAN_ROWS = int(os.environ.get("MIN_CLEAN_ROWS", "1000"))
+REQUIRE_SUPABASE_WRITE = os.environ.get("REQUIRE_SUPABASE_WRITE", "false").strip().lower() in ("1", "true", "yes", "y")
 
 # 🆕 v22: quản lý client tập trung — tạo lại khi dính lỗi mạng
 _SUPABASE_STATE = {'client': None}
@@ -625,11 +674,26 @@ def _normalize_to_standard(df, fill_company=True):
                 df[col] = df['Mã chứng khoán'].apply(lambda x: get_company_profile(x)[0])
             elif col == 'Tên ngành' and fill_company and 'Mã chứng khoán' in df.columns:
                 df[col] = df['Mã chứng khoán'].apply(lambda x: get_company_profile(x)[1])
-            elif col == 'Loại báo cáo': df[col] = 'Chỉ số thị trường, Định giá & Cổ tức'
-            elif col == 'Loại kỳ': df[col] = 'Real-time'
-            elif col == 'Năm': df[col] = str(datetime.now().year)
-            elif col == 'Ngày kỳ': df[col] = datetime.today().strftime('%Y-%m-%d')
+            elif col == 'Loại báo cáo': df[col] = ''
+            elif col == 'Loại kỳ': df[col] = 'Không xác định'
+            elif col == 'Năm': df[col] = np.nan
+            elif col == 'Ngày kỳ': df[col] = ''
             else: df[col] = ''
+    # Chỉ suy luận loại dữ liệu từ tên chỉ tiêu; tuyệt đối không gắn ngày hôm nay
+    # vào bản ghi thiếu ngày vì sẽ làm dữ liệu cũ trông như dữ liệu mới.
+    metric = df['Chỉ tiêu tiếng Việt'].fillna('').astype(str).str.strip().str.lower()
+    market_metric = metric.str.contains(r'giá cổ phiếu|giá mở cửa|giá cao nhất|giá thấp nhất|giá đóng cửa|khối lượng giao dịch|cổ phiếu lưu hành|vốn hóa|cổ tức', regex=True)
+    missing_report = df['Loại báo cáo'].fillna('').astype(str).str.strip().eq('')
+    df.loc[missing_report & market_metric, 'Loại báo cáo'] = 'Chỉ số thị trường, Định giá & Cổ tức'
+    missing_period = df['Loại kỳ'].fillna('').astype(str).str.strip().isin(['', 'Không xác định'])
+    df.loc[missing_period & market_metric, 'Loại kỳ'] = 'Real-time'
+    date_text = df['Ngày kỳ'].fillna('').astype(str).str.strip()
+    year_text = df['Năm'].fillna('').astype(str).str.extract(r'(\d{4})', expand=False)
+    year_from_date = date_text.str.extract(r'(\d{4})', expand=False)
+    df['Năm'] = year_text.fillna(year_from_date)
+    missing_date = date_text.eq('') & df['Loại kỳ'].astype(str).eq('Năm')
+    annual_year = pd.to_numeric(df['Năm'], errors='coerce')
+    df.loc[missing_date & annual_year.notna(), 'Ngày kỳ'] = annual_year[missing_date & annual_year.notna()].astype(int).astype(str) + '-12-31'
     return df[STANDARD_COLUMNS].copy()
 
 @cached(ttl=600)
@@ -698,9 +762,11 @@ def upsert_to_supabase(df, batch_size=UPSERT_BATCH_START):
         payload['Mã chứng khoán'] = payload['Mã chứng khoán'].astype(str).str.strip().str.upper()
         payload = payload[payload['Mã chứng khoán'] != '']
         payload = payload[payload['Mã chứng khoán'] != 'NAN']
-        payload = payload.rename(columns=VN_TO_EN_MAP)
+        payload = payload.rename(columns={**VN_TO_EN_MAP, **PROVENANCE_TO_DB})
 
         valid_cols = ['ticker', 'company_name', 'sector', 'report_type', 'period_type', 'year', 'report_date', 'item_vn', 'value']
+        if SUPABASE_STORE_PROVENANCE:
+            valid_cols += list(PROVENANCE_TO_DB.values())
         for col in valid_cols:
             if col not in payload.columns: payload[col] = None
 
@@ -729,7 +795,7 @@ def upsert_to_supabase(df, batch_size=UPSERT_BATCH_START):
                 s = str(s).strip()
                 return s if s else None
 
-            records.append({
+            record = {
                 'ticker': ticker,
                 'company_name': clean_str(row['company_name']),
                 'sector': clean_str(row['sector']),
@@ -739,7 +805,17 @@ def upsert_to_supabase(df, batch_size=UPSERT_BATCH_START):
                 'report_date': clean_str(row['report_date']),
                 'item_vn': item,
                 'value': float(val)
-            })
+            }
+            if SUPABASE_STORE_PROVENANCE:
+                source_count_value = pd.to_numeric(row.get("source_count", 0), errors="coerce")
+                record.update({
+                    "source_name": clean_str(row.get("source_name")),
+                    "source_crosscheck": clean_str(row.get("source_crosscheck")),
+                    "retrieved_at_utc": clean_str(row.get("retrieved_at_utc")),
+                    "quality_status": clean_str(row.get("quality_status")),
+                    "source_count": int(source_count_value) if pd.notna(source_count_value) else 0,
+                })
+            records.append(record)
 
         total = len(records)
         if skipped_bad:
@@ -839,35 +915,43 @@ def load_daily_stock_data():
     except Exception: return pd.DataFrame()
 
 # ==========================================
-# 3. DANH SÁCH 122 MÃ & THÔNG TIN DOANH NGHIỆP (GIỮ NGUYÊN 100%)
+# 3. DANH SÁCH DUY NHẤT 120 MÃ HOSE — KHỚP VỚI APP
 # ==========================================
-def load_122_master_tickers():
-
-    # Curated universe excludes UPCoM; it may include verified HOSE and HNX symbols.
-
-    raw_tickers = [
+HOSE_TICKERS_120 = (
         'ACB', 'AGR', 'ANV', 'BAF', 'BCM', 'BFC', 'BID', 'BMI', 'BMP', 'BSI',
         'BSR', 'BVH', 'BWE', 'CII', 'CMG', 'CTD', 'CTG', 'CTI', 'CTR', 'CTS',
-        'DBC', 'DCM', 'DGC', 'DGW', 'DHC', 'DIG', 'DP3', 'DPM', 'DPR', 'DSE',
+        'DBC', 'DCM', 'DGC', 'DGW', 'DHC', 'DIG', 'DPM', 'DPR', 'DSE',
         'DXG', 'EIB', 'EVF', 'FPT', 'FRT', 'FTS', 'GAS', 'GEE', 'GEX',
         'GMD', 'GVR', 'HAG', 'HCM', 'HDB', 'HDC', 'HDG', 'HHV', 'HPG', 'HSG',
         'HT1', 'HVN', 'IJC', 'KBC', 'KDC', 'KDH', 'LPB', 'LSS', 'MBB', 'MCH',
         'MSB', 'MSN', 'MWG', 'NAB', 'NKG', 'NLG', 'NT2', 'NVL', 'OCB', 'PAN',
-        'PC1', 'PDR', 'PET', 'PHR', 'PLX', 'POW', 'PSD', 'PVD', 'PVT', 'REE',
+        'PC1', 'PDR', 'PET', 'PHR', 'PLX', 'POW', 'PVD', 'PVT', 'REE',
         'SAB', 'SBA', 'SBT', 'SHB', 'SIP', 'SJD', 'SJS', 'SSB', 'SSI', 'STB',
         'SZC', 'TAL', 'TCB', 'TCH', 'TCM', 'TCX', 'TDC', 'TDM', 'TMP', 'TPB',
         'TTA', 'TV2', 'VCB', 'VCG', 'VCI', 'VCK', 'VGC', 'VHC', 'VHM', 'VIB',
         'VIC', 'VIX', 'VJC', 'VND', 'VNM', 'VPB', 'VPI', 'VPL', 'VPX', 'VRE',
         'VSC', 'VSH', 'VTP'
-    ]
-    # Loại L18 và PNJ; danh sách crawler hiện tại vốn đã không có hai mã này.
-    raw_tickers = [ticker for ticker in raw_tickers if ticker not in {"L18", "PNJ"}]
-    if len(raw_tickers) != 122 or len(set(raw_tickers)) != 122:
-        raise ValueError(f"Danh sách mã phải có đúng 122 mã duy nhất, hiện có {len(raw_tickers)} mã / {len(set(raw_tickers))} mã duy nhất.")
-    return {t.strip().upper(): "HOSE_OR_OTHER"
-            for t in raw_tickers if t.strip()}
+)
+HOSE_TICKER_SET = frozenset(HOSE_TICKERS_120)
+ALLOWED_INDEX_TICKERS = frozenset({"VN-INDEX"})
+
+if len(HOSE_TICKERS_120) != 120 or len(HOSE_TICKER_SET) != 120:
+    raise ValueError(
+        f"Universe HOSE cần đúng 120 mã duy nhất; nhận {len(HOSE_TICKERS_120)} / {len(HOSE_TICKER_SET)}"
+    )
+if HOSE_TICKER_SET.intersection({"L18", "PNJ", "LHC", "DP3", "PSD"}):
+    raise ValueError("Phát hiện mã đã loại hoặc mã HNX trong danh sách HOSE.")
+
+
+def load_120_hose_tickers():
+    """Danh mục nguồn duy nhất: 120 mã HOSE, không chứa HNX/UPCoM."""
+    return {ticker: "HOSE" for ticker in HOSE_TICKERS_120}
+
 
 def get_company_profile(symbol):
+    symbol = str(symbol or "").strip().upper()
+    if symbol not in HOSE_TICKER_SET:
+        return symbol or "N/A", "Khác"
     tech_list = ["FPT", "CMG", "VTP", "ICT", "ELC", "CTR", "VGI", "VNZ", "FOX", "FOC", "VTK", "MFS", "VEC"]
     bank_list = ["VCB","BID","TCB","MBB","ACB","CTG","VPB","STB","SHB","HDB","LPB","MSB","OCB","NAB","SSB","EIB","TPB","ABB","BAB"]
     securities_list = ["SSI","VCI","HCM","VND","SHS","MBS","FTS","BSI","CTS","VIX","VDS","ORS","AGR","DSE","BVS","EVF","IPA","EVS","HBS","PSI","WSS","F88"]
@@ -2083,6 +2167,7 @@ def fetch_market_indices():
                 continue
             market_records.append({
                 "Mã chứng khoán": "VN-INDEX",
+                "_provider": source_label,
                 "Tên doanh nghiệp": "Chỉ số VN-INDEX",
                 "Tên ngành": "Chỉ số thị trường",
                 "Loại báo cáo": "Chỉ số thị trường OHLCV",
@@ -2107,6 +2192,7 @@ def fetch_market_indices():
         if np.isfinite(value) and value != 0:
             market_records.append({
                 "Mã chứng khoán": "VN-INDEX",
+                "_provider": source_label,
                 "Tên doanh nghiệp": "Chỉ số VN-INDEX",
                 "Tên ngành": "Chỉ số thị trường",
                 "Loại báo cáo": "Chỉ số thị trường, Định giá & Cổ tức",
@@ -2131,7 +2217,8 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
     records = []
     statements = {"balance_sheet": "Bảng cân đối kế toán", "income_statement": "Báo cáo kết quả kinh doanh", "cash_flow": "Báo cáo lưu chuyển tiền tệ"}
     target_symbols = set(ticker_market_map.keys())
-    for exchange in ["HSX", "HNX"]:
+    # Universe crawler chỉ gồm HOSE; không quét nguồn BCTC HNX.
+    for exchange in ["HSX"]:
         for stmt_key, stmt_name in statements.items():
             try:
                 print(f"  📥 Đang tải {stmt_name} cho sàn {exchange}...")
@@ -2152,7 +2239,10 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
                     if fv is None or fv == 0: continue
                     symbol = row['Mã chứng khoán']
                     company_name, sector_name = get_company_profile(symbol)
-                    year_val = str(row['Năm'])
+                    year_number = pd.to_numeric(row['Năm'], errors='coerce')
+                    if pd.isna(year_number):
+                        continue
+                    year_val = str(int(year_number))
                     metric_vn = force_vietnamese_label(row['Chỉ tiêu tiếng Việt'], stmt_name)
                     if not metric_vn: continue
                     records.append({
@@ -2170,7 +2260,8 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
 # ==========================================
 def process_single_ticker(symbol, category):
     recs = []
-    suffixes = ['.HN', '.VN'] if category == 'HNX' else ['.VN']
+    # Universe HOSE: chỉ dùng hậu tố Yahoo Finance của HOSE.
+    suffixes = ['.VN']
     for suffix in suffixes:
         try:
             ticker = yf.Ticker(f"{symbol}{suffix}", session=session)
@@ -2206,7 +2297,8 @@ QUARTER_MIN_PERIODS = 4
 def fetch_yf_quarter_single(symbol, category=None):
     recs = []
     t0 = time.monotonic()
-    suffixes = ['.HN', '.VN'] if category == 'HNX' else ['.VN']
+    # Universe HOSE: không thử mã HNX.
+    suffixes = ['.VN']
     for suffix in suffixes:
         try:
             ticker = yf.Ticker(f"{symbol}{suffix}")
@@ -2258,12 +2350,16 @@ def fetch_quarter_multithread(symbols, market_map=None):
 # ==========================================
 def _add_source(records, source_name, priority=None):
     if priority is None: priority = PRIORITY_MAP.get(source_name, 99)
+    fetched_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    provider = SOURCE_REGISTRY.get(source_name, source_name)
     for r in records:
         r['_source'] = source_name
         r['_priority'] = priority
+        r['_provider'] = str(r.get('_provider') or provider)
+        r['_fetched_at'] = str(r.get('_fetched_at') or fetched_at)
     return records
 
-def apply_first_principles_cleaning(df):
+def apply_first_principles_cleaning_legacy(df):
     print("\n🧹 BƯỚC 6: 5 TẦNG CLEANING...")
     if df is None or df.empty:
         return pd.DataFrame(columns=STANDARD_COLUMNS)
@@ -2351,6 +2447,142 @@ def apply_first_principles_cleaning(df):
 
     print(f"  [Tầng 5] ✅ Đã xóa dòng trắng. Còn {len(df):,} dòng.")
     return df[STANDARD_COLUMNS]
+
+
+def apply_first_principles_cleaning(df):
+    """Five-stage gate: schema, normalization, plausibility, consensus, output provenance."""
+    print("\n🧹 BƯỚC 6: 5 TẦNG KIỂM SOÁT DỮ LIỆU...")
+    empty = pd.DataFrame(columns=OUTPUT_COLUMNS)
+    if df is None or df.empty:
+        return empty
+    work = df.copy()
+    for col in STANDARD_COLUMNS:
+        if col not in work.columns:
+            work[col] = np.nan if col in ("Năm", "Giá trị") else ""
+    for col, default in (("_source", "UNKNOWN"), ("_provider", "UNKNOWN"),
+                         ("_priority", 99), ("_fetched_at", "")):
+        if col not in work.columns:
+            work[col] = default
+    before = len(work)
+
+    # Tier 1: schema, ticker allowlist, numeric/finite values.
+    work["Mã chứng khoán"] = work["Mã chứng khoán"].fillna("").astype(str).str.strip().str.upper()
+    work["Chỉ tiêu tiếng Việt"] = work["Chỉ tiêu tiếng Việt"].fillna("").astype(str).str.strip()
+    work["Giá trị"] = pd.to_numeric(work["Giá trị"].astype(str).str.replace(",", "", regex=False).str.strip(), errors="coerce")
+    work = work[work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS)]
+    work = work[work["Chỉ tiêu tiếng Việt"].str.lower().ne("")]
+    work = work[work["Giá trị"].notna() & np.isfinite(work["Giá trị"]) & work["Giá trị"].ne(0)]
+    print(f"  [Tầng 1/5] Cấu trúc + danh mục + số hữu hạn: {len(work):,}/{before:,} dòng.")
+    if work.empty:
+        return empty
+
+    # Tier 2: units, report periods, VAS and Vietnamese labels.
+    work["Loại báo cáo"] = work["Loại báo cáo"].fillna("").astype(str).str.strip()
+    work["Loại kỳ"] = work["Loại kỳ"].fillna("").astype(str).str.strip()
+    period_map = {"annual": "Năm", "year": "Năm", "yearly": "Năm",
+                  "quarter": "Quý", "quarterly": "Quý", "realtime": "Real-time"}
+    work["Loại kỳ"] = work["Loại kỳ"].map(lambda x: period_map.get(x.lower(), x))
+    for label, normalizer in (("Giá cổ phiếu hiện tại", norm_price),
+                              ("Tổng số lượng cổ phiếu lưu hành", norm_shares),
+                              ("Vốn hóa thị trường", norm_market_cap)):
+        mask = work["Chỉ tiêu tiếng Việt"].eq(label)
+        if mask.any():
+            work.loc[mask, "Giá trị"] = work.loc[mask, "Giá trị"].map(normalizer)
+    work = work.dropna(subset=["Giá trị"])
+    work = work[work["Giá trị"].ne(0)]
+    before_labels = len(work)
+    work, _ = sweep_labels(work)
+    print(f"  [Tầng 2/5] Chuẩn đơn vị + VAS + nhãn: {len(work):,}/{before_labels:,} dòng.")
+    if work.empty:
+        return empty
+
+    # Tier 3: valid reporting periods, no fabricated dates, no future/stale quotes.
+    work["Ngày kỳ"] = work["Ngày kỳ"].fillna("").astype(str).str.strip()
+    iso_date_prefix = work["Ngày kỳ"].str.extract(r"^(\d{4}-\d{2}-\d{2})", expand=False)
+    work.loc[iso_date_prefix.notna(), "Ngày kỳ"] = iso_date_prefix[iso_date_prefix.notna()]
+    year_from_period = work["Ngày kỳ"].str.extract(r"(\d{4})", expand=False)
+    years = pd.to_numeric(work["Năm"], errors="coerce").fillna(pd.to_numeric(year_from_period, errors="coerce"))
+    work["Năm"] = years
+    valid_year = years.between(1990, datetime.now().year + 1)
+    has_period = work["Ngày kỳ"].str.match(r"^\d{4}-12-31$|^\d{4}-Q[1-4]$|^\d{4}-\d{2}-\d{2}$")
+    work = work[valid_year & has_period].copy()
+    date_part = work["Ngày kỳ"].str.match(r"^\d{4}-\d{2}-\d{2}$")
+    parsed_dates = pd.to_datetime(work.loc[date_part, "Ngày kỳ"], errors="coerce")
+    future_idx = parsed_dates[parsed_dates > pd.Timestamp.now().normalize() + pd.Timedelta(days=1)].index
+    if len(future_idx):
+        work = work.drop(index=future_idx)
+    live_metric = work["Chỉ tiêu tiếng Việt"].isin({"Giá cổ phiếu hiện tại", "Tổng số lượng cổ phiếu lưu hành", "Vốn hóa thị trường"})
+    live_dates = pd.to_datetime(work.loc[live_metric, "Ngày kỳ"], errors="coerce")
+    stale_idx = live_dates[(pd.Timestamp.now().normalize() - live_dates).dt.days > REALTIME_MAX_AGE_DAYS].index
+    if len(stale_idx):
+        work = work.drop(index=stale_idx)
+    print(f"  [Tầng 3/5] Kỳ hợp lệ + chặn ngày tương lai/giá quá cũ: còn {len(work):,} dòng.")
+    if work.empty:
+        return empty
+
+    # Tier 4: compare distinct providers; keep the strongest value but flag conflicts.
+    keys = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
+    work["_priority"] = pd.to_numeric(work["_priority"], errors="coerce").fillna(99)
+    work["_provider"] = work["_provider"].fillna("UNKNOWN").astype(str)
+    work = work.sort_values(["_priority", "_fetched_at"], ascending=[True, False], kind="stable")
+    audit_rows = []
+    for _, group in work.groupby(keys, dropna=False, sort=False):
+        per_provider = group.groupby("_provider", sort=False)["Giá trị"].median()
+        source_values = pd.to_numeric(per_provider, errors="coerce").dropna()
+        source_count = int(source_values.index.nunique())
+        spread = 0.0
+        if source_count > 1:
+            center = float(np.median(source_values.values))
+            spread = (float(source_values.max()) - float(source_values.min())) / max(abs(center), 1.0)
+        status = ("Cần đối chiếu" if spread > CROSS_SOURCE_RELATIVE_TOLERANCE
+                  else "Đã đối chiếu" if source_count > 1 else "Một nguồn")
+        winner = group.iloc[0].copy()
+        winner["_audit_sources"] = " | ".join(str(x) for x in source_values.index.tolist())
+        winner["_audit_count"] = source_count
+        winner["_audit_status"] = status
+        audit_rows.append(winner)
+    work = pd.DataFrame(audit_rows).reset_index(drop=True)
+    conflicts = int(work["_audit_status"].eq("Cần đối chiếu").sum())
+    print(f"  [Tầng 4/5] Đối chiếu nguồn: {len(work):,} chỉ tiêu; {conflicts:,} lệch quá ngưỡng.")
+
+    # Tier 5: balance-sheet consistency, format and persist per-row provenance.
+    warning_periods = set()
+    bctc = work[work["Loại báo cáo"].astype(str).str.contains("Bảng cân đối", na=False)]
+    if not bctc.empty:
+        try:
+            wide = bctc.pivot_table(index=["Mã chứng khoán", "Ngày kỳ"], columns="Chỉ tiêu tiếng Việt", values="Giá trị", aggfunc="first")
+            assets = next((c for c in wide.columns if "Tổng tài sản" in str(c) or "Tổng cộng tài sản" in str(c)), None)
+            liabs = next((c for c in wide.columns if "Nợ phải trả" in str(c)), None)
+            equity = next((c for c in wide.columns if "Vốn chủ sở hữu" in str(c)), None)
+            if assets and liabs and equity:
+                diff = (wide[assets] - wide[liabs] - wide[equity]).abs()
+                bad = diff > np.maximum(wide[assets].abs() * 0.03, 1_000_000)
+                warning_periods = set(diff[bad].index.tolist())
+        except Exception as exc:
+            print(f"  ⚠️ Không chạy được kiểm tra cân đối BCTC: {type(exc).__name__}")
+
+    output_rows = []
+    for row in work.to_dict("records"):
+        value = float(row["Giá trị"])
+        if not math.isfinite(value) or value == 0:
+            continue
+        value = round(value, 4)
+        formatted = str(int(value)) if value.is_integer() else format(value, ".4f").rstrip("0").rstrip(".")
+        quality = row.get("_audit_status", "Một nguồn")
+        if (row["Mã chứng khoán"], row["Ngày kỳ"]) in warning_periods:
+            quality = "Cần đối chiếu BCTC" if quality == "Đã đối chiếu" else f"{quality}; lệch cân đối"
+        item = {col: row.get(col, "") for col in STANDARD_COLUMNS}
+        item["Giá trị"] = formatted
+        item["Năm"] = int(float(row["Năm"]))
+        item["Nguồn dữ liệu"] = str(row.get("_provider") or SOURCE_REGISTRY.get(row.get("_source"), row.get("_source", "UNKNOWN")))
+        item["Nguồn đối chiếu"] = str(row.get("_audit_sources", ""))
+        item["Thời điểm cào UTC"] = str(row.get("_fetched_at", ""))
+        item["Trạng thái kiểm tra"] = quality
+        item["Số nguồn đối chiếu"] = int(row.get("_audit_count", 1))
+        output_rows.append(item)
+    result = pd.DataFrame(output_rows, columns=OUTPUT_COLUMNS)
+    print(f"  [Tầng 5/5] Chốt lưu: {len(result):,} dòng; {result['Nguồn dữ liệu'].nunique() if not result.empty else 0} nguồn/provider.")
+    return result
 
 # ==========================================
 # 10.5 🆕 v23.4: CHỈ SỐ ĐỊNH GIÁ DẪN XUẤT BẰNG PANDAS/NUMPY (hết dòng P/E, P/B, ROE = 0)
@@ -2512,13 +2744,17 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.1 (HỢP NHẤT: SẠCH ANH + CHUẨN ĐƠN VỊ + CHỈ SỐ DẪN XUẤT)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.4 (6 NGUỒN + 5 TẦNG + HOSE 120)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
+    print("  📡 6 nguồn: " + " | ".join(UPSTREAM_SOURCES))
+    print("  🧹 5 tầng: cấu trúc | chuẩn hóa | hợp lệ/độ mới | đối chiếu | provenance/lưu trữ")
 
-    ticker_market_map = load_122_master_tickers()
-    print(f"  🏦 Universe theo dõi (không gồm UPCoM): {len(ticker_market_map)} mã.")
+    ticker_market_map = load_120_hose_tickers()
+    if set(ticker_market_map) != HOSE_TICKER_SET:
+        raise RuntimeError("Danh sách chạy và danh sách HOSE chuẩn không khớp.")
+    print(f"  🏦 Universe HOSE đồng bộ app: {len(ticker_market_map)}/120 mã.")
     all_master_records = []
 
     def _accumulate(recs, source):
@@ -2528,8 +2764,7 @@ def main():
         for r in recs:
             symbol = str(r.get('Mã chứng khoán') or '').strip().upper()
             report_type = str(r.get('Loại báo cáo') or '').lower()
-            is_market_index = 'chỉ số' in report_type
-            if symbol and symbol not in ticker_market_map and not is_market_index:
+            if symbol not in ticker_market_map and symbol not in ALLOWED_INDEX_TICKERS:
                 dropped_outside += 1
                 continue
             lab = force_vietnamese_label(r.get('Chỉ tiêu tiếng Việt'), r.get('Loại báo cáo'))
@@ -2539,7 +2774,7 @@ def main():
             r['Chỉ tiêu tiếng Việt'] = lab
             kept.append(r)
         if dropped_outside:
-            print(f"  🧹 [{source}] loại {dropped_outside:,} dòng ngoài universe 122 mã.")
+            print(f"  🧹 [{source}] loại {dropped_outside:,} dòng ngoài 120 mã HOSE / VN-INDEX.")
         if dropped:
             print(f"  🧹 [{source}] chặn {dropped:,} nhãn Anh/rác ngay khi nạp.")
         if not kept: return
@@ -2665,23 +2900,43 @@ def main():
 
     # BƯỚC 6
     df_master = pd.DataFrame(all_master_records)
-    df_clean = apply_first_principles_cleaning(df_master) if not df_master.empty else pd.DataFrame(columns=STANDARD_COLUMNS)
+    df_clean = apply_first_principles_cleaning(df_master) if not df_master.empty else pd.DataFrame(columns=OUTPUT_COLUMNS)
 
     # 🆕 v22 BƯỚC 6.5: tính chỉ số định giá dẫn xuất bằng pandas/numpy (đè giá trị 0/sai cũ)
     if not df_clean.empty:
         derived = compute_derived_valuation_metrics(df_clean)
         if derived:
             df_der = pd.DataFrame(derived)[STANDARD_COLUMNS]
-            df_all = pd.concat([df_clean, df_der], ignore_index=True)
+            df_der["Nguồn dữ liệu"] = SOURCE_REGISTRY["DERIVED"]
+            df_der["Nguồn đối chiếu"] = ""
+            df_der["Thời điểm cào UTC"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            df_der["Trạng thái kiểm tra"] = "Giá trị dẫn xuất · kiểm tra công thức"
+            df_der["Số nguồn đối chiếu"] = 0
+            df_all = pd.concat([df_clean.reindex(columns=OUTPUT_COLUMNS), df_der.reindex(columns=OUTPUT_COLUMNS)], ignore_index=True)
             df_all = df_all.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='last')
-            df_clean = df_all[STANDARD_COLUMNS]
+            df_clean = df_all[OUTPUT_COLUMNS]
             print(f"  ✅ [BƯỚC 6.5] Gộp chỉ số dẫn xuất -> tổng {len(df_clean):,} dòng.")
 
     # CHỐT CUỐI: quét lại toàn bộ trước khi ghi file
     if not df_clean.empty:
+        df_clean['Mã chứng khoán'] = df_clean['Mã chứng khoán'].astype(str).str.strip().str.upper()
+        allowed_output = HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS
+        before_ticker_gate = len(df_clean)
+        df_clean = df_clean[df_clean['Mã chứng khoán'].isin(allowed_output)].copy()
+        print(f"  [Cổng mã cuối] Giữ {len(df_clean):,}/{before_ticker_gate:,} dòng thuộc 120 mã HOSE và VN-INDEX.")
         df_clean, n_sweep = sweep_labels(df_clean)
         df_clean = df_clean.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='first')
         print(f"  [Cổng cuối] Quét lại {len(df_clean):,} nhãn: loại thêm {n_sweep} nhãn Anh/rác sót.")
+
+    # Không thay dữ liệu tốt đã có bằng một lượt cào rỗng/thiếu phủ.
+    stock_rows = df_clean[df_clean["Mã chứng khoán"].isin(HOSE_TICKER_SET)] if not df_clean.empty else df_clean
+    covered_tickers = int(stock_rows["Mã chứng khoán"].nunique()) if not stock_rows.empty else 0
+    coverage_ratio = covered_tickers / max(len(HOSE_TICKER_SET), 1)
+    print(f"  🛡️ Cổng lưu: {len(df_clean):,} dòng sạch · độ phủ {covered_tickers}/120 ({coverage_ratio:.1%}).")
+    if len(df_clean) < MIN_CLEAN_ROWS:
+        raise RuntimeError(f"Từ chối ghi đè dữ liệu: chỉ có {len(df_clean):,} dòng sạch; cần ≥{MIN_CLEAN_ROWS:,}.")
+    if coverage_ratio < MIN_TICKER_COVERAGE_RATIO:
+        raise RuntimeError(f"Từ chối ghi đè dữ liệu: độ phủ {coverage_ratio:.1%} thấp hơn ngưỡng {MIN_TICKER_COVERAGE_RATIO:.1%}.")
 
     # BƯỚC 7 — CHỈ LƯU ĐÚNG 2 FILE CHÍNH
     os.makedirs('data', exist_ok=True)
@@ -2699,14 +2954,18 @@ def main():
     if COVERAGE_REPORT and not df_clean.empty:
         export_coverage_report(df_clean, set(ticker_market_map.keys()))
 
-    # BƯỚC 8 — KHÔNG BAO GIỜ làm fail job
+    # BƯỚC 8 — Supabase là bắt buộc khi workflow bật REQUIRE_SUPABASE_WRITE.
     if PUSH_TO_SUPABASE:
         print("\n📤 BƯỚC 8: Đẩy Supabase (engine bền vững v22)...")
         try:
             ok = upsert_to_supabase(df_clean)
+            if not ok and REQUIRE_SUPABASE_WRITE:
+                raise RuntimeError("Supabase không xác nhận upsert thành công; workflow sẽ không công bố bản dữ liệu mới.")
             if ok and PURGE_SUPABASE_BAD:
                 purge_supabase_bad_rows()
         except Exception as e:
+            if REQUIRE_SUPABASE_WRITE:
+                raise
             print(f"⚠️ BƯỚC 8 lỗi đã chặn: {type(e).__name__}: {e} (dữ liệu vẫn an toàn trong 2 file chính)")
 
     _cleanup_temp_files()
@@ -2714,7 +2973,8 @@ def main():
     print("=" * 62)
     print(f" 🎉 HOÀN TẤT! Tổng: {len(df_clean):,} dòng")
     if not df_clean.empty:
-        print(f" - Số mã: {df_clean['Mã chứng khoán'].nunique()}/122")
+        print(f" - Số mã cổ phiếu HOSE: {df_clean[df_clean['Mã chứng khoán'].isin(HOSE_TICKER_SET)]['Mã chứng khoán'].nunique()}/120")
+        print(f" - Có dữ liệu VN-INDEX: {'Có' if 'VN-INDEX' in set(df_clean['Mã chứng khoán']) else 'Không'}")
         for k, v in df_clean['Loại kỳ'].value_counts().items():
             print(f"     • {k}: {v:,}")
         en_left = int(df_clean['Chỉ tiêu tiếng Việt'].map(_looks_english).sum())
@@ -2725,15 +2985,16 @@ def main():
     print("=" * 62)
 
 # ==============================================================================
-# 🆕 v22: CỔNG VÀO CHẶN MỌI EXCEPTION -> WORKFLOW KHÔNG BAO GIỜ EXIT 1
+# Fail-safe: lưu bản emergency nhưng báo lỗi để workflow không công bố dữ liệu cũ như mới.
 # ==============================================================================
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
         print("\n⚠️ Bị dừng bởi người dùng.")
+        sys.exit(130)
     except Exception:
-        print("\n🛑 LỖI TỔNG ĐÃ ĐƯỢC CHẶN (workflow sẽ KHÔNG exit 1):")
+        print("\n🛑 LỖI TỔNG: giữ nguyên dữ liệu đã công bố và đánh dấu lượt cào thất bại.")
         traceback.print_exc()
         try:
             if _ALL_RECORDS_GLOBAL:
@@ -2742,7 +3003,7 @@ if __name__ == "__main__":
                 print("  💾 Đã lưu khẩn cấp data/_emergency_backup.csv")
         except Exception:
             pass
-    sys.exit(0)
+        sys.exit(1)
 
 
 
