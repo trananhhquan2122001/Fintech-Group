@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v22.6 (EXACT CSV NUMBER FORMATTING)
+# Financial Data Scraper Pipeline — v22.7 (QUARTER LABEL TRANSLATION GATE)
 # ============================================================================
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
@@ -15,6 +15,7 @@
 # ✅ Parquet giữ đủ provenance; CSV rút gọn cột audit nếu gần chạm giới hạn GitHub 99 MiB.
 # ✅ Supabase chỉ nhận 9 cột schema chuẩn; lỗi API cố định in mã/chi tiết và dừng ngay, không retry hàng nghìn batch.
 # ✅ CSV giữ số nguyên VND không có đuôi .0; số có phần lẻ giữ dấu chấm và phần lẻ thật. Parquet vẫn là số để tính toán.
+# ✅ Nhãn Yahoo quý đi qua force_vietnamese_label và cổng dịch cuối; loại nhãn không dịch được, không để tiếng Anh lọt ra file.
 # ============================================================================
 name: Financial Data Scraper Pipeline
 
@@ -138,6 +139,7 @@ jobs:
           import pandas as pd
           import numpy as np
           import yfinance as yf
+          import main as finex_dictionary
 
           t0 = time.time()
           csv_path = 'data/vietnam_stock_database_tong_hop.csv'
@@ -198,6 +200,9 @@ jobs:
                               v_num = pd.to_numeric(val, errors='coerce')
                               if pd.isna(v_num) or not np.isfinite(float(v_num)) or float(v_num) == 0.0:
                                   continue
+                              metric_vn = finex_dictionary.force_vietnamese_label(str(item_label).strip(), rep_name)
+                              if not metric_vn:
+                                  continue
                               row = {c: '' for c in cols}
                               if 'Mã chứng khoán' in row: row['Mã chứng khoán'] = tk
                               if 'Tên doanh nghiệp' in row: row['Tên doanh nghiệp'] = comp
@@ -206,7 +211,7 @@ jobs:
                               if 'Loại kỳ' in row: row['Loại kỳ'] = period_label
                               if 'Năm' in row: row['Năm'] = yr_val
                               if 'Ngày kỳ' in row: row['Ngày kỳ'] = rep_date_str
-                              if 'Chỉ tiêu tiếng Việt' in row: row['Chỉ tiêu tiếng Việt'] = str(item_label).strip()
+                              if 'Chỉ tiêu tiếng Việt' in row: row['Chỉ tiêu tiếng Việt'] = metric_vn
                               if 'Giá trị' in row: row['Giá trị'] = float(v_num)
                               rows.append(row)
               except Exception as e:
@@ -422,6 +427,7 @@ jobs:
           python << 'PYEOF'
           import pandas as pd
           import os, sys, re, math
+          import main as finex_dictionary
 
           csv_path = 'data/vietnam_stock_database_tong_hop.csv'
           pq_path  = 'data/vietnam_stock_database.parquet'
@@ -432,9 +438,6 @@ jobs:
 
           # Giữ nguyên biểu diễn gốc của Giá trị để chuẩn hóa chuỗi cuối mà không tự thêm .0.
           df = pd.read_csv(csv_path, low_memory=False, dtype={'Giá trị': 'string'})
-          total = len(df)
-          tickers = df['Mã chứng khoán'].nunique() if 'Mã chứng khoán' in df.columns else 0
-
           with open('main.py', 'r', encoding='utf-8') as f:
               main_source = f.read()
           ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
@@ -443,19 +446,44 @@ jobs:
               sys.exit(1)
           ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
           expected_tickers = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
-          actual_tickers = set(df['Mã chứng khoán'].dropna().astype(str).str.strip().str.upper()) if 'Mã chứng khoán' in df.columns else set()
+          required = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Chỉ tiêu tiếng Việt', 'Giá trị']
+          missing = [c for c in required if c not in df.columns]
+          if missing:
+              print(f'❌ Thiếu cột bắt buộc: {missing}')
+              sys.exit(1)
+
+          # Chuẩn hóa toàn bộ nhãn sau khi đã gộp nguồn chính và bước bù quý Yahoo.
+          raw_labels = df['Chỉ tiêu tiếng Việt'].fillna('').astype(str)
+          report_types = df['Loại báo cáo'].fillna('').astype(str)
+          normalized_labels = [
+              finex_dictionary.force_vietnamese_label(label, report_type)
+              for label, report_type in zip(raw_labels, report_types)
+          ]
+          labels_series = pd.Series(normalized_labels, index=df.index, dtype='object')
+          translated_count = int((raw_labels != labels_series.fillna('')).sum())
+          rejected_count = int(labels_series.isna().sum())
+          keep_labels = labels_series.notna() & labels_series.astype(str).str.strip().ne('')
+          df = df.loc[keep_labels].copy()
+          df['Chỉ tiêu tiếng Việt'] = labels_series.loc[keep_labels].astype(str)
+          remaining_english = df['Chỉ tiêu tiếng Việt'].map(finex_dictionary._looks_english)
+          if remaining_english.any():
+              samples = df.loc[remaining_english, 'Chỉ tiêu tiếng Việt'].drop_duplicates().head(20).tolist()
+              raise RuntimeError(f'Cổng dịch chặn {int(remaining_english.sum())} nhãn còn tiếng Anh: {samples}')
+          dedup_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
+          dedup_keys = [column for column in dedup_keys if column in df.columns]
+          before_dedup = len(df)
+          df = df.drop_duplicates(subset=dedup_keys, keep='last')
+          print(f'🌐 Cổng từ điển: chuẩn hóa {translated_count:,} nhãn; loại {rejected_count:,} nhãn rỗng/không dịch; gộp trùng {before_dedup-len(df):,} dòng.')
+
+          total = len(df)
+          tickers = df['Mã chứng khoán'].nunique() if 'Mã chứng khoán' in df.columns else 0
+          actual_tickers = set(df['Mã chứng khoán'].dropna().astype(str).str.strip().str.upper())
           covered_tickers = expected_tickers & actual_tickers
           missing_tickers = sorted(expected_tickers - actual_tickers)
           min_coverage_count = math.ceil(len(expected_tickers) * 0.95)
           print(f'📊 Tổng dòng sạch: {total:,} | Số mã: {tickers} | Độ phủ universe: {len(covered_tickers)}/{len(expected_tickers)}')
           if missing_tickers:
               print(f'⚠️ Chưa có dữ liệu cho {len(missing_tickers)} mã: {", ".join(missing_tickers)}')
-
-          required = ['Mã chứng khoán', 'Loại kỳ', 'Năm', 'Chỉ tiêu tiếng Việt', 'Giá trị']
-          missing = [c for c in required if c not in df.columns]
-          if missing:
-              print(f'❌ Thiếu cột bắt buộc: {missing}')
-              sys.exit(1)
 
           raw_value_text = df['Giá trị'].astype('string').copy()
           val_num = pd.to_numeric(raw_value_text, errors='coerce')
