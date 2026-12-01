@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v22.2 (AUTO RUN 00:17 VIETNAM TIME)
+# Financial Data Scraper Pipeline — v22.3 (HOSE UNIVERSE COMPATIBILITY, 00:17 VIETNAM TIME)
 # ============================================================================
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
@@ -11,6 +11,7 @@
 # ✅ Giữ nguyên: bỏ VNDirect BCTC, quét Quý đa luồng, clean/verify, HF + Supabase
 # ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
 # ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
+# ✅ Đọc danh mục từ raw_tickers (bản cũ) hoặc HOSE_TICKERS_120 (crawler v24.4/v24.5).
 # ============================================================================
 name: Financial Data Scraper Pipeline
 
@@ -146,10 +147,11 @@ jobs:
           import re
           with open('main.py', 'r', encoding='utf-8') as f:
               main_source = f.read()
-          ticker_match = re.search(r'(?ms)^\s*raw_tickers\s*=\s*\[(.*?)^\s*\]', main_source)
+          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
           if not ticker_match:
-              raise RuntimeError('Không đọc được danh sách raw_tickers từ main.py')
-          ticker_set = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_match.group(1)))
+              raise RuntimeError('Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
+          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
+          ticker_set = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
           if not ticker_set:
               raise RuntimeError('Danh sách raw_tickers trong main.py rỗng')
           tickers = sorted(ticker_set)
@@ -431,11 +433,12 @@ jobs:
 
           with open('main.py', 'r', encoding='utf-8') as f:
               main_source = f.read()
-          ticker_match = re.search(r'(?ms)^\s*raw_tickers\s*=\s*\[(.*?)^\s*\]', main_source)
+          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
           if not ticker_match:
-              print('❌ Không đọc được danh sách raw_tickers từ main.py')
+              print('❌ Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
               sys.exit(1)
-          expected_tickers = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_match.group(1)))
+          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
+          expected_tickers = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
           actual_tickers = set(df['Mã chứng khoán'].dropna().astype(str).str.strip().str.upper()) if 'Mã chứng khoán' in df.columns else set()
           covered_tickers = expected_tickers & actual_tickers
           missing_tickers = sorted(expected_tickers - actual_tickers)
