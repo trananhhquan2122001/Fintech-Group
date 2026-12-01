@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v22.5 (SUPABASE PAYLOAD + DIAGNOSTICS)
+# Financial Data Scraper Pipeline — v22.6 (EXACT CSV NUMBER FORMATTING)
 # ============================================================================
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
@@ -14,6 +14,7 @@
 # ✅ Đọc danh mục từ raw_tickers (bản cũ) hoặc HOSE_TICKERS_120 (crawler v24.4/v24.5).
 # ✅ Parquet giữ đủ provenance; CSV rút gọn cột audit nếu gần chạm giới hạn GitHub 99 MiB.
 # ✅ Supabase chỉ nhận 9 cột schema chuẩn; lỗi API cố định in mã/chi tiết và dừng ngay, không retry hàng nghìn batch.
+# ✅ CSV giữ số nguyên VND không có đuôi .0; số có phần lẻ giữ dấu chấm và phần lẻ thật. Parquet vẫn là số để tính toán.
 # ============================================================================
 name: Financial Data Scraper Pipeline
 
@@ -429,7 +430,8 @@ jobs:
               print('❌ Không tìm thấy file CSV')
               sys.exit(1)
 
-          df = pd.read_csv(csv_path, low_memory=False)
+          # Giữ nguyên biểu diễn gốc của Giá trị để chuẩn hóa chuỗi cuối mà không tự thêm .0.
+          df = pd.read_csv(csv_path, low_memory=False, dtype={'Giá trị': 'string'})
           total = len(df)
           tickers = df['Mã chứng khoán'].nunique() if 'Mã chứng khoán' in df.columns else 0
 
@@ -455,7 +457,8 @@ jobs:
               print(f'❌ Thiếu cột bắt buộc: {missing}')
               sys.exit(1)
 
-          val_num = pd.to_numeric(df['Giá trị'], errors='coerce')
+          raw_value_text = df['Giá trị'].astype('string').copy()
+          val_num = pd.to_numeric(raw_value_text, errors='coerce')
           null_count = int(val_num.isna().sum())
           zero_count = int((val_num == 0).sum())
           print(f'🔍 Kiểm tra sạch: null={null_count} | zero={zero_count}')
@@ -504,8 +507,23 @@ jobs:
                   df[col] = df[col].fillna('').astype(str)
           df.to_parquet(pq_path, index=False, engine='pyarrow', compression='snappy')
 
-          # CSV vẫn đủ các cột dữ liệu chính; provenance chi tiết được giữ nguyên trong Parquet.
+          # Chuẩn hóa chuỗi số chính xác cho CSV: bỏ .0 giả ở số nguyên, giữ phần thập phân có thật.
+          from decimal import Decimal, InvalidOperation
+          def format_exact_number(raw):
+              try:
+                  number = Decimal(str(raw).strip().replace(',', ''))
+              except (InvalidOperation, ValueError):
+                  raise RuntimeError(f'Giá trị không thể chuẩn hóa chính xác: {raw!r}')
+              if not number.is_finite():
+                  raise RuntimeError(f'Giá trị không hữu hạn: {raw!r}')
+              text = format(number.normalize(), 'f')
+              if '.' in text:
+                  text = text.rstrip('0').rstrip('.')
+              return text
+
+          # CSV vẫn đủ cột dữ liệu chính; Parquet giữ provenance đầy đủ và cột Giá trị dạng số.
           compact_csv = df.drop(columns=['Nguồn đối chiếu', 'Thời điểm cào UTC'], errors='ignore')
+          compact_csv['Giá trị'] = [format_exact_number(v) for v in raw_value_text]
           compact_csv.to_csv(csv_path, index=False, encoding='utf-8-sig')
           csv_mb = os.path.getsize(csv_path) / 1024 / 1024
           print(f'📄 CSV: {csv_mb:.1f} MB')
