@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v22.3 (HOSE UNIVERSE COMPATIBILITY, 00:17 VIETNAM TIME)
+# Financial Data Scraper Pipeline — v22.4 (HOSE + CSV SIZE SAFE, 00:17 VIETNAM TIME)
 # ============================================================================
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
@@ -12,6 +12,7 @@
 # ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
 # ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
 # ✅ Đọc danh mục từ raw_tickers (bản cũ) hoặc HOSE_TICKERS_120 (crawler v24.4/v24.5).
+# ✅ Parquet giữ đủ provenance; CSV rút gọn cột audit nếu gần chạm giới hạn GitHub 99 MiB.
 # ============================================================================
 name: Financial Data Scraper Pipeline
 
@@ -486,10 +487,36 @@ jobs:
               sys.exit(1)
           print(f'✅ Đạt ngưỡng dữ liệu: {total:,} dòng, {len(covered_tickers)}/{len(expected_tickers)} mã (tối thiểu 95%).')
 
+          # Lưu Parquet đầy đủ provenance trước; ép kiểu đồng nhất để tránh lỗi Arrow mixed types.
+          df['Giá trị'] = val_num.astype('float64')
+          year_num = pd.to_numeric(df['Năm'], errors='coerce')
+          date_year = pd.to_datetime(df['Ngày kỳ'], errors='coerce').dt.year
+          year_num = year_num.fillna(date_year)
+          if year_num.isna().any():
+              raise RuntimeError(f"Không thể lưu Parquet: thiếu năm ở {int(year_num.isna().sum())} dòng.")
+          df['Năm'] = year_num.astype('int64')
+          if 'Số nguồn đối chiếu' in df.columns:
+              df['Số nguồn đối chiếu'] = pd.to_numeric(df['Số nguồn đối chiếu'], errors='coerce').fillna(0).astype('int64')
+          numeric_cols = {'Giá trị', 'Năm', 'Số nguồn đối chiếu'}
+          for col in df.columns:
+              if col not in numeric_cols:
+                  df[col] = df[col].fillna('').astype(str)
+          df.to_parquet(pq_path, index=False, engine='pyarrow', compression='snappy')
+
+          # CSV vẫn đủ các cột dữ liệu chính; provenance chi tiết được giữ nguyên trong Parquet.
+          compact_csv = df.drop(columns=['Nguồn đối chiếu', 'Thời điểm cào UTC'], errors='ignore')
+          compact_csv.to_csv(csv_path, index=False, encoding='utf-8-sig')
           csv_mb = os.path.getsize(csv_path) / 1024 / 1024
           print(f'📄 CSV: {csv_mb:.1f} MB')
           if csv_mb >= 99.0:
-              print('❌ File CSV vượt ngưỡng an toàn 99 MB của GitHub')
+              # Nếu vẫn lớn, bỏ thêm các cột audit ngắn; Parquet vẫn giữ bản đầy đủ.
+              audit_cols = ['Nguồn dữ liệu', 'Trạng thái kiểm tra', 'Số nguồn đối chiếu']
+              compact_csv = compact_csv.drop(columns=audit_cols, errors='ignore')
+              compact_csv.to_csv(csv_path, index=False, encoding='utf-8-sig')
+              csv_mb = os.path.getsize(csv_path) / 1024 / 1024
+              print(f'📄 CSV sau khi rút gọn audit: {csv_mb:.1f} MB; audit đầy đủ vẫn có trong Parquet.')
+          if csv_mb >= 99.0:
+              print('❌ CSV vẫn vượt ngưỡng 99 MB sau khi rút gọn; giữ workflow ở trạng thái lỗi để không push file quá giới hạn.')
               sys.exit(1)
 
           if os.path.exists(pq_path):
