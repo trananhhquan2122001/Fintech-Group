@@ -253,7 +253,7 @@ jobs:
           PYEOF
 
       # ==========================================
-      # 2c. Làm sạch dữ liệu, ép số chuẩn & tự điền Năm
+      # 2c. Làm sạch dữ liệu, giữ nguyên số gốc & tự điền Năm
       # ==========================================
       - name: Clean Data & Format Numbers
         run: |
@@ -262,6 +262,7 @@ jobs:
           import os
           import numpy as np
           import pandas as pd
+          from decimal import Decimal, InvalidOperation
 
           csv_path = 'data/vietnam_stock_database_tong_hop.csv'
           pq_path  = 'data/vietnam_stock_database.parquet'
@@ -274,19 +275,35 @@ jobs:
           df = df.dropna(how='all')
 
           if 'Giá trị' in df.columns:
-              val_num = pd.to_numeric(df['Giá trị'], errors='coerce')
-              mask = val_num.notna() & (val_num != 0) & np.isfinite(val_num)
-              df = df[mask].copy()
-              val_clean = val_num[mask]
+              def exact_number(raw):
+                  text = str(raw).strip().replace(chr(160), '').replace(' ', '')
+                  if not text or text.lower() in {'nan', 'none', 'null', '-'}:
+                      return None
+                  negative = text.startswith('(') and text.endswith(')')
+                  if negative:
+                      text = text[1:-1]
+                  text = text.replace('%', '').replace(',', '')
+                  if text.count('.') > 1:
+                      text = text.replace('.', '')
+                  try:
+                      number = Decimal(text)
+                  except (InvalidOperation, ValueError):
+                      return None
+                  if not number.is_finite():
+                      return None
+                  if negative:
+                      number = -number
+                  return number
 
-              if np.all(np.isclose(val_clean, np.round(val_clean), atol=1e-9)):
-                  df['Giá trị'] = np.round(val_clean).astype('int64')
-              else:
-                  def fmt_num(x):
-                      if np.isclose(x, round(x), atol=1e-9):
-                          return str(int(round(x)))
-                      return f'{x:.6f}'.rstrip('0').rstrip('.')
-                  df['Giá trị'] = [fmt_num(v) for v in val_clean]
+              parsed = df['Giá trị'].map(exact_number)
+              mask = parsed.map(lambda x: x is not None and x != 0)
+              df = df[mask].copy()
+              def exact_text(number):
+                  text = format(number, 'f')
+                  if '.' in text:
+                      text = text.rstrip('0').rstrip('.')
+                  return '0' if text in {'-0', ''} else text
+              df['Giá trị'] = [exact_text(value) for value in parsed[mask]]
 
           if 'Năm' in df.columns and 'Ngày kỳ' in df.columns:
               yr_num = pd.to_numeric(df['Năm'], errors='coerce')
@@ -308,7 +325,7 @@ jobs:
 
           csv_mb = os.path.getsize(csv_path) / 1024 / 1024
           pq_mb  = os.path.getsize(pq_path) / 1024 / 1024 if os.path.exists(pq_path) else 0
-          print(f'🧹 Làm sạch: {before_rows:,} -> {after_rows:,} dòng | CSV: {csv_mb:.2f} MB | Parquet: {pq_mb:.2f} MB')
+          print(f'🧹 Làm sạch, giữ chính xác số gốc: {before_rows:,} -> {after_rows:,} dòng | CSV: {csv_mb:.2f} MB | Parquet: {pq_mb:.2f} MB')
           PYEOF
 
       # ==========================================
