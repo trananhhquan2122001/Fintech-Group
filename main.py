@@ -1,7 +1,10 @@
-"""
-FINEX VN STOCK DATABASE CRAWLER - v24.7 (EXACT SOURCE VALUES)
+"""a
+FINEX VN STOCK DATABASE CRAWLER - v24.8 (OFFICIAL FILING RECONCILIATION)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
+  ✅ v24.8: Đối chiếu thêm BCTC gốc online theo config/official_filings_manifest.csv;
+     ghi rõ khớp/lệch/chưa xác minh và URL/trang. Không thay giá trị khi phát hiện lệch.
+     Mirror Hugging Face và Supabase cũ không còn được tính là nguồn độc lập.
   ✅ v24.7: Giữ chuỗi số gốc chính xác đến CSV; bỏ làm tròn 4 chữ số thập phân.
      Số 0 cuối của số nguyên là giá trị thật theo đơn vị đồng, không bị cắt bỏ.
   ✅ v24.6: Bổ sung từ điển Yahoo quarterly và cổng dịch bắt buộc trước khi xuất CSV/Parquet/Supabase.
@@ -62,6 +65,7 @@ import pandas as pd
 import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
+from official_filing_reconcile import reconcile_with_official_filings
 
 # ==============================================================================
 # 🛡️ BẮT SIGTERM (CHỐNG TREO) — GIỮ NGUYÊN
@@ -2579,14 +2583,17 @@ def apply_first_principles_cleaning(df):
     if work.empty:
         return empty
 
-    # Tier 4: compare distinct providers; keep the strongest value but flag conflicts.
+    # Tier 4: compare independent providers only; mirrors/cached FINEX are not confirmation.
     keys = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
     work["_priority"] = pd.to_numeric(work["_priority"], errors="coerce").fillna(99)
     work["_provider"] = work["_provider"].fillna("UNKNOWN").astype(str)
+    work["_source"] = work["_source"].fillna("UNKNOWN").astype(str)
+    independent_sources = {"VN_FINANCIAL", "YFINANCE", "YF_QUARTER", "VNDIRECT_BCTC", "OFFICIAL_FILING"}
     work = work.sort_values(["_priority", "_fetched_at"], ascending=[True, False], kind="stable")
     audit_rows = []
     for _, group in work.groupby(keys, dropna=False, sort=False):
-        per_provider = group.groupby("_provider", sort=False)["Giá trị"].median()
+        independent = group[group["_source"].isin(independent_sources)]
+        per_provider = independent.groupby("_provider", sort=False)["Giá trị"].median()
         source_values = pd.to_numeric(per_provider, errors="coerce").dropna()
         source_count = int(source_values.index.nunique())
         spread = 0.0
@@ -2594,7 +2601,9 @@ def apply_first_principles_cleaning(df):
             center = float(np.median(source_values.values))
             spread = (float(source_values.max()) - float(source_values.min())) / max(abs(center), 1.0)
         status = ("Cần đối chiếu" if spread > CROSS_SOURCE_RELATIVE_TOLERANCE
-                  else "Đã đối chiếu" if source_count > 1 else "Một nguồn")
+                  else "Đã đối chiếu độc lập" if source_count > 1
+                  else "Một nguồn độc lập" if source_count == 1
+                  else "Chưa đối chiếu độc lập")
         winner = group.iloc[0].copy()
         winner["_audit_sources"] = " | ".join(str(x) for x in source_values.index.tolist())
         winner["_audit_count"] = source_count
@@ -2804,7 +2813,7 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.6 (6 NGUỒN + 5 TẦNG + HOSE 120 + QUARTER VIETNAMESE GATE)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.8 (HOSE 120 + EXACT VALUES + OFFICIAL FILING AUDIT)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
@@ -2987,6 +2996,9 @@ def main():
         df_clean, n_sweep = sweep_labels(df_clean)
         df_clean = df_clean.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='first')
         print(f"  [Cổng cuối] Quét lại {len(df_clean):,} nhãn: loại thêm {n_sweep} nhãn Anh/rác sót.")
+        # Đối chiếu BCTC với PDF gốc online theo ticker/kỳ/loại báo cáo trong manifest.
+        # Không tìm thấy URL hoặc không đọc được tài liệu sẽ được ghi là chưa xác minh.
+        df_clean = reconcile_with_official_filings(df_clean)
 
     # Không thay dữ liệu tốt đã có bằng một lượt cào rỗng/thiếu phủ.
     stock_rows = df_clean[df_clean["Mã chứng khoán"].isin(HOSE_TICKER_SET)] if not df_clean.empty else df_clean
