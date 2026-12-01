@@ -1,7 +1,9 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v24.8 (OFFICIAL FILING RECONCILIATION)
+FINEX VN STOCK DATABASE CRAWLER - v24.9 (CANONICAL PERIODS + PROVENANCE + LABEL SAFETY)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
+  ✅ v24.9: Chuẩn hóa kỳ quý trước đối chiếu/khử trùng; lưu nguyên provenance khi nạp mirror;
+     gắn nguồn/trạng thái tường minh; tách nhãn Cash, Cash Financial và Cash Equivalents.
   ✅ v24.8: Đối chiếu thêm BCTC gốc online theo config/official_filings_manifest.csv;
      ghi rõ khớp/lệch/chưa xác minh và URL/trang. Không thay giá trị khi phát hiện lệch.
      Mirror Hugging Face và Supabase cũ không còn được tính là nguồn độc lập.
@@ -545,7 +547,8 @@ VAS_WHITELIST.update([
 
 ALIAS_TO_VAS = {
     "Total Assets": "Tổng cộng tài sản", "Current Assets": "Tài sản ngắn hạn", "Total Non Current Assets": "Tài sản dài hạn",
-    "Cash And Cash Equivalents": "Tiền và các khoản tương đương tiền", "Cash": "Tiền và các khoản tương đương tiền", "Cash Financial": "Tiền và các khoản tương đương tiền",
+    # Keep cash subcomponents distinct; merging these aliases produced false duplicate labels.
+    "Cash And Cash Equivalents": "Tiền và các khoản tương đương tiền", "Cash": "Tiền mặt", "Cash Financial": "Tiền và đầu tư tài chính ngắn hạn",
     "Short Term Investments": "Đầu tư tài chính ngắn hạn", "Other Short Term Investments": "Đầu tư tài chính ngắn hạn",
     "Accounts Receivable": "Phải thu ngắn hạn của khách hàng", "Receivables": "Các khoản phải thu ngắn hạn",
     "Inventory": "Hàng tồn kho", "Net PPE": "Tài sản cố định hữu hình", "Gross PPE": "Nguyên giá", "Accumulated Depreciation": "Hao mòn lũy kế",
@@ -981,6 +984,9 @@ def _normalize_to_standard(df, fill_company=True):
         'year': 'Năm', 'date': 'Ngày kỳ', 'report_date': 'Ngày kỳ',
         'item_vn': 'Chỉ tiêu tiếng Việt', 'item': 'Chỉ tiêu tiếng Việt', 'metric': 'Chỉ tiêu tiếng Việt',
         'value': 'Giá trị',
+        'source_name': 'Nguồn dữ liệu', 'source_crosscheck': 'Nguồn đối chiếu',
+        'retrieved_at_utc': 'Thời điểm cào UTC', 'quality_status': 'Trạng thái kiểm tra',
+        'source_count': 'Số nguồn đối chiếu',
     }
     rename = {c: col_alias[str(c).lower()] for c in df.columns if str(c).lower() in col_alias and c not in STANDARD_COLUMNS}
     if rename: df = df.rename(columns=rename)
@@ -1011,7 +1017,9 @@ def _normalize_to_standard(df, fill_company=True):
     missing_date = date_text.eq('') & df['Loại kỳ'].astype(str).eq('Năm')
     annual_year = pd.to_numeric(df['Năm'], errors='coerce')
     df.loc[missing_date & annual_year.notna(), 'Ngày kỳ'] = annual_year[missing_date & annual_year.notna()].astype(int).astype(str) + '-12-31'
-    return df[STANDARD_COLUMNS].copy()
+    # Preserve existing provenance when reusing the FINEX mirror or Supabase.
+    metadata = [c for c in PROVENANCE_COLUMNS if c in df.columns]
+    return df[STANDARD_COLUMNS + metadata].copy()
 
 @cached(ttl=600)
 def load_data_from_supabase():
@@ -2725,8 +2733,25 @@ def _add_source(records, source_name, priority=None):
     for r in records:
         r['_source'] = source_name
         r['_priority'] = priority
-        r['_provider'] = str(r.get('_provider') or provider)
-        r['_fetched_at'] = str(r.get('_fetched_at') or fetched_at)
+        inherited_provider = ""
+        for candidate in (r.get('_provider'), r.get('Nguồn dữ liệu')):
+            try:
+                if candidate is None or pd.isna(candidate):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            candidate_text = str(candidate).strip()
+            if candidate_text.lower() not in {"", "nan", "none", "null", "unknown"}:
+                inherited_provider = candidate_text
+                break
+        r['_provider'] = inherited_provider or str(provider)
+        fetched_value = r.get('_fetched_at')
+        try:
+            if fetched_value is None or pd.isna(fetched_value) or str(fetched_value).strip().lower() in {"", "nan", "none", "null"}:
+                fetched_value = fetched_at
+        except (TypeError, ValueError):
+            fetched_value = fetched_at
+        r['_fetched_at'] = str(fetched_value)
     return records
 
 def apply_first_principles_cleaning_legacy(df):
@@ -2870,13 +2895,35 @@ def apply_first_principles_cleaning(df):
     iso_date_prefix = work["Ngày kỳ"].str.extract(r"^(\d{4}-\d{2}-\d{2})", expand=False)
     work.loc[iso_date_prefix.notna(), "Ngày kỳ"] = iso_date_prefix[iso_date_prefix.notna()]
     year_from_period = work["Ngày kỳ"].str.extract(r"(\d{4})", expand=False)
-    years = pd.to_numeric(work["Năm"], errors="coerce").fillna(pd.to_numeric(year_from_period, errors="coerce"))
+    # The period date is authoritative when the stored year disagrees with it.
+    years = pd.to_numeric(year_from_period, errors="coerce").fillna(pd.to_numeric(work["Năm"], errors="coerce"))
     work["Năm"] = years
     valid_year = years.between(1990, datetime.now().year + 1)
+    # Canonicalize all quarter encodings before consensus/deduplication:
+    #   (Quý, 2026-Q3), (Quý 3, 2026-09-30), and (Quarter 3, 2026-Q3)
+    # become (Quý, 2026-09-30). This prevents duplicate rows from period aliases.
+    period_text = work["Loại kỳ"].astype(str).str.strip()
+    quarter_from_type = period_text.str.extract(r"(?i)^(?:quý|quarter)\s*([1-4])$", expand=False)
+    quarter_from_code = work["Ngày kỳ"].str.extract(r"^(\d{4})-Q([1-4])$", flags=re.IGNORECASE)[1]
+    quarter_number = quarter_from_code.fillna(quarter_from_type)
+    iso_month = pd.to_numeric(work["Ngày kỳ"].str.extract(r"^\d{4}-(\d{2})-\d{2}$", expand=False), errors="coerce")
+    month_quarter = (((iso_month - 1) // 3) + 1).where(period_text.str.lower().isin({"quý", "quarter"})).dropna().astype(int).astype(str)
+    quarter_number = quarter_number.fillna(month_quarter)
+    quarter_end = quarter_number.map({"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31"})
+    quarter_mask = quarter_number.notna() & quarter_end.notna() & years.notna()
+    if quarter_mask.any():
+        work.loc[quarter_mask, "Loại kỳ"] = "Quý"
+        work.loc[quarter_mask, "Ngày kỳ"] = (
+            years.loc[quarter_mask].astype(int).astype(str) + "-" + quarter_end.loc[quarter_mask]
+        )
     has_period = work["Ngày kỳ"].str.match(r"^\d{4}-12-31$|^\d{4}-Q[1-4]$|^\d{4}-\d{2}-\d{2}$")
     work = work[valid_year & has_period].copy()
     date_part = work["Ngày kỳ"].str.match(r"^\d{4}-\d{2}-\d{2}$")
     parsed_dates = pd.to_datetime(work.loc[date_part, "Ngày kỳ"], errors="coerce")
+    invalid_date_idx = parsed_dates[parsed_dates.isna()].index
+    if len(invalid_date_idx):
+        work = work.drop(index=invalid_date_idx)
+        parsed_dates = parsed_dates.drop(index=invalid_date_idx)
     future_idx = parsed_dates[parsed_dates > pd.Timestamp.now().normalize() + pd.Timedelta(days=1)].index
     if len(future_idx):
         work = work.drop(index=future_idx)
@@ -2892,8 +2939,8 @@ def apply_first_principles_cleaning(df):
     # Tier 4: compare independent providers only; mirrors/cached FINEX are not confirmation.
     keys = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
     work["_priority"] = pd.to_numeric(work["_priority"], errors="coerce").fillna(99)
-    work["_provider"] = work["_provider"].fillna("UNKNOWN").astype(str)
-    work["_source"] = work["_source"].fillna("UNKNOWN").astype(str)
+    work["_provider"] = work["_provider"].fillna("").astype(str).str.strip().replace("", "Không rõ nguồn · cần xác minh")
+    work["_source"] = work["_source"].fillna("").astype(str).str.strip().replace("", "UNKNOWN")
     independent_sources = {"VN_FINANCIAL", "YFINANCE", "YF_QUARTER", "VNDIRECT_BCTC", "OFFICIAL_FILING"}
     work = work.sort_values(["_priority", "_fetched_at"], ascending=[True, False], kind="stable")
     audit_rows = []
@@ -2903,10 +2950,19 @@ def apply_first_principles_cleaning(df):
         source_values = pd.to_numeric(per_provider, errors="coerce").dropna()
         source_count = int(source_values.index.nunique())
         spread = 0.0
+        provider_inconsistent = False
+        for _, provider_rows in independent.groupby("_provider", sort=False):
+            provider_vals = pd.to_numeric(provider_rows["Giá trị"], errors="coerce").dropna()
+            if len(provider_vals) > 1:
+                provider_spread = (float(provider_vals.max()) - float(provider_vals.min())) / max(abs(float(provider_vals.median())), 1.0)
+                if provider_spread > CROSS_SOURCE_RELATIVE_TOLERANCE:
+                    provider_inconsistent = True
+                    break
         if source_count > 1:
             center = float(np.median(source_values.values))
             spread = (float(source_values.max()) - float(source_values.min())) / max(abs(center), 1.0)
-        status = ("Cần đối chiếu" if spread > CROSS_SOURCE_RELATIVE_TOLERANCE
+        status = ("Cần đối chiếu: cùng nguồn có số liệu mâu thuẫn" if provider_inconsistent
+                  else "Cần đối chiếu" if spread > CROSS_SOURCE_RELATIVE_TOLERANCE
                   else "Đã đối chiếu độc lập" if source_count > 1
                   else "Một nguồn độc lập" if source_count == 1
                   else "Chưa đối chiếu độc lập")
@@ -2916,7 +2972,7 @@ def apply_first_principles_cleaning(df):
         winner["_audit_status"] = status
         audit_rows.append(winner)
     work = pd.DataFrame(audit_rows).reset_index(drop=True)
-    conflicts = int(work["_audit_status"].eq("Cần đối chiếu").sum())
+    conflicts = int(work["_audit_status"].astype(str).str.startswith("Cần đối chiếu").sum())
     print(f"  [Tầng 4/5] Đối chiếu nguồn: {len(work):,} chỉ tiêu; {conflicts:,} lệch quá ngưỡng.")
 
     # Tier 5: balance-sheet consistency, format and persist per-row provenance.
@@ -2949,9 +3005,12 @@ def apply_first_principles_cleaning(df):
         item = {col: row.get(col, "") for col in STANDARD_COLUMNS}
         item["Giá trị"] = formatted
         item["Năm"] = int(float(row["Năm"]))
-        item["Nguồn dữ liệu"] = str(row.get("_provider") or SOURCE_REGISTRY.get(row.get("_source"), row.get("_source", "UNKNOWN")))
+        source_name = str(row.get("_provider") or SOURCE_REGISTRY.get(row.get("_source"), row.get("_source", "UNKNOWN"))).strip()
+        item["Nguồn dữ liệu"] = source_name or "Không rõ nguồn · cần xác minh"
         item["Nguồn đối chiếu"] = str(row.get("_audit_sources", ""))
         item["Thời điểm cào UTC"] = str(row.get("_fetched_at", ""))
+        if item["Nguồn dữ liệu"] == "Không rõ nguồn · cần xác minh":
+            quality = f"{quality}; thiếu nguồn gốc"
         item["Trạng thái kiểm tra"] = quality
         item["Số nguồn đối chiếu"] = int(row.get("_audit_count", 1))
         output_rows.append(item)
@@ -3119,7 +3178,7 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.8 (HOSE 120 + EXACT VALUES + OFFICIAL FILING AUDIT)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.9 (HOSE 120 + DEDUP + LABEL/PROVENANCE FIX)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
@@ -3305,6 +3364,13 @@ def main():
         # Đối chiếu BCTC với PDF gốc online theo ticker/kỳ/loại báo cáo trong manifest.
         # Không tìm thấy URL hoặc không đọc được tài liệu sẽ được ghi là chưa xác minh.
         df_clean = reconcile_with_official_filings(df_clean)
+        unique_key = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
+        duplicate_rows = int(df_clean.duplicated(subset=unique_key, keep=False).sum())
+        if duplicate_rows:
+            raise RuntimeError(f"Chặn xuất dữ liệu: còn {duplicate_rows:,} dòng trùng sau chuẩn hóa kỳ và nhãn.")
+        missing_source = df_clean['Nguồn dữ liệu'].fillna('').astype(str).str.strip().eq('').sum()
+        if missing_source:
+            raise RuntimeError(f"Chặn xuất dữ liệu: còn {int(missing_source):,} dòng thiếu nguồn dữ liệu.")
 
     # Không thay dữ liệu tốt đã có bằng một lượt cào rỗng/thiếu phủ.
     stock_rows = df_clean[df_clean["Mã chứng khoán"].isin(HOSE_TICKER_SET)] if not df_clean.empty else df_clean
