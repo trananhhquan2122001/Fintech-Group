@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v22.7 (QUARTER LABEL TRANSLATION GATE)
+# Financial Data Scraper Pipeline — v22.9 (OFFICIAL FILING RECONCILIATION)
 # ============================================================================
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
@@ -15,6 +15,8 @@
 # ✅ Parquet giữ đủ provenance; CSV rút gọn cột audit nếu gần chạm giới hạn GitHub 99 MiB.
 # ✅ Supabase chỉ nhận 9 cột schema chuẩn; lỗi API cố định in mã/chi tiết và dừng ngay, không retry hàng nghìn batch.
 # ✅ CSV giữ số nguyên VND không có đuôi .0; số có phần lẻ giữ dấu chấm và phần lẻ thật. Parquet vẫn là số để tính toán.
+# ✅ BCTC gốc: cài PyMuPDF, đọc danh sách URL chính thức trong config/official_filings_manifest.csv;
+#    không có URL thì ghi Chưa đối chiếu báo cáo gốc, không coi mirror/Supabase là nguồn độc lập.
 # ✅ Nhãn Yahoo quý đi qua force_vietnamese_label và cổng dịch cuối; loại nhãn không dịch được, không để tiếng Anh lọt ra file.
 # ============================================================================
 name: Financial Data Scraper Pipeline
@@ -76,11 +78,12 @@ jobs:
             "openpyxl>=3.1" \
             "tqdm>=4.66" \
             "requests>=2.32" \
+            "PyMuPDF>=1.24" \
             "lxml>=5.0" \
             "beautifulsoup4>=4.12" \
             "cloudscraper==1.2.71"
           echo "📦 Đã cài:"
-          pip list | grep -Ei "^(yfinance|pandas|numpy|pyarrow|httpx|supabase|cloudscraper|huggingface-hub|tenacity) "
+          pip list | grep -Ei "^(yfinance|pandas|numpy|pyarrow|httpx|supabase|cloudscraper|huggingface-hub|tenacity|pymupdf) "
 
       # ==========================================
       # 1. Diagnostic nhanh các nguồn
