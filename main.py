@@ -1,7 +1,10 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v24.4 (6 NGUỒN, 5 TẦNG KIỂM SOÁT)
+FINEX VN STOCK DATABASE CRAWLER - v24.5 (FIX PARQUET MIXED TYPES)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
+  ✅ v24.5: Chuẩn hóa schema trước khi lưu; cột Giá trị là số float nhất quán trong Parquet,
+     cột năm/count là số nguyên, cột văn bản luôn là chuỗi; CSV vẫn hiển thị gọn.
+     Ghi hai file vào tệp tạm, chỉ thay file chính sau khi cả CSV và Parquet đều ghi thành công.
   ✅ 6 NGUỒN: Hugging Face mirror, vnfinancialdata, Yahoo Finance, TCBS, VNDirect, VPS.
   ✅ 5 TẦNG: kiểm cấu trúc → chuẩn nhãn/đơn vị → kiểm giá trị/độ mới → đối chiếu nguồn → chốt lưu.
   ✅ UNIVERSE: đúng 120 mã HOSE; mọi mã ngoài danh sách bị loại trước khi lưu.
@@ -2744,7 +2747,7 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.4 (6 NGUỒN + 5 TẦNG + HOSE 120)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.5 (6 NGUỒN + 5 TẦNG + HOSE 120 + PARQUET FIX)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
@@ -2938,15 +2941,64 @@ def main():
     if coverage_ratio < MIN_TICKER_COVERAGE_RATIO:
         raise RuntimeError(f"Từ chối ghi đè dữ liệu: độ phủ {coverage_ratio:.1%} thấp hơn ngưỡng {MIN_TICKER_COVERAGE_RATIO:.1%}.")
 
-    # BƯỚC 7 — CHỈ LƯU ĐÚNG 2 FILE CHÍNH
+    # BƯỚC 7 — CHỈ LƯU ĐÚNG 2 FILE CHÍNH; chuẩn hóa schema tránh ArrowTypeError mixed types.
     os.makedirs('data', exist_ok=True)
     csv_path = 'data/vietnam_stock_database_tong_hop.csv'
     parquet_path = 'data/vietnam_stock_database.parquet'
 
     _cleanup_temp_files()
 
-    df_clean.to_csv(csv_path, index=False, encoding='utf-8-sig')
-    df_clean.to_parquet(parquet_path, engine='pyarrow', index=False)
+    df_store = df_clean.copy()
+    value_num = pd.to_numeric(
+        df_store['Giá trị'].astype('string').str.replace(',', '', regex=False),
+        errors='coerce'
+    )
+    invalid_values = value_num.isna() | ~np.isfinite(value_num.astype(float))
+    if invalid_values.any():
+        raise RuntimeError(
+            f"Từ chối ghi dữ liệu: cột Giá trị có {int(invalid_values.sum())} ô không phải số hữu hạn."
+        )
+    df_store['Giá trị'] = value_num.astype('float64')
+
+    year_num = pd.to_numeric(df_store['Năm'], errors='coerce')
+    if year_num.isna().any():
+        raise RuntimeError(f"Từ chối ghi dữ liệu: cột Năm thiếu/sai tại {int(year_num.isna().sum())} dòng.")
+    df_store['Năm'] = year_num.astype('int64')
+
+    if 'Số nguồn đối chiếu' in df_store.columns:
+        count_num = pd.to_numeric(df_store['Số nguồn đối chiếu'], errors='coerce').fillna(0)
+        df_store['Số nguồn đối chiếu'] = count_num.astype('int64')
+
+    numeric_columns = {'Năm', 'Giá trị', 'Số nguồn đối chiếu'}
+    for column in df_store.columns:
+        if column not in numeric_columns:
+            df_store[column] = df_store[column].fillna('').astype(str)
+
+    # CSV duy trì dạng số gọn cho người đọc; Parquet lưu số thực để app/analytics dùng trực tiếp.
+    df_csv = df_store.copy()
+    df_csv['Giá trị'] = value_num.map(
+        lambda value: str(int(value)) if float(value).is_integer()
+        else format(float(value), '.4f').rstrip('0').rstrip('.')
+    )
+
+    csv_tmp = csv_path + '.tmp'
+    parquet_tmp = parquet_path + '.tmp'
+    try:
+        df_csv.to_csv(csv_tmp, index=False, encoding='utf-8-sig')
+        df_store.to_parquet(parquet_tmp, engine='pyarrow', index=False)
+        os.replace(csv_tmp, csv_path)
+        os.replace(parquet_tmp, parquet_path)
+    except Exception:
+        for temp_path in (csv_tmp, parquet_tmp):
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+        raise
+
+    # Upsert cùng schema đã được chuẩn hóa kiểu dữ liệu.
+    df_clean = df_store
     print(f"\n💾 ĐÃ LƯU ĐÚNG 2 FILE CHÍNH:")
     print(f"   → CSV:     {csv_path}")
     print(f"   → PARQUET: {parquet_path} ({os.path.getsize(parquet_path)/1024/1024:.2f} MB)")
