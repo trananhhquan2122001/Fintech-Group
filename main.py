@@ -1,7 +1,9 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v24.6 (QUARTER VIETNAMESE LABEL GATE)
+FINEX VN STOCK DATABASE CRAWLER - v24.7 (EXACT SOURCE VALUES)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
+  ✅ v24.7: Giữ chuỗi số gốc chính xác đến CSV; bỏ làm tròn 4 chữ số thập phân.
+     Số 0 cuối của số nguyên là giá trị thật theo đơn vị đồng, không bị cắt bỏ.
   ✅ v24.6: Bổ sung từ điển Yahoo quarterly và cổng dịch bắt buộc trước khi xuất CSV/Parquet/Supabase.
   ✅ v24.5: Chuẩn hóa schema trước khi lưu; cột Giá trị là số float nhất quán trong Parquet,
      cột năm/count là số nguyên, cột văn bản luôn là chuỗi; CSV vẫn hiển thị gọn.
@@ -51,6 +53,7 @@ import re
 import json
 import unicodedata
 import traceback
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1422,8 +1425,8 @@ def format_value(x):
         if s.count('.') > 1:
             s = s.replace('.', '')
         try:
-            val = float(s)
-        except (TypeError, ValueError):
+            val = Decimal(s)
+        except (TypeError, ValueError, InvalidOperation):
             return None
         if neg:
             val = -val
@@ -1431,15 +1434,48 @@ def format_value(x):
         try:
             if pd.isna(x):
                 return None
-            val = float(x)
-        except (TypeError, ValueError):
+            val = Decimal(str(x))
+        except (TypeError, ValueError, InvalidOperation):
             return None
-    if not math.isfinite(val) or abs(val) > 1e18:
+    if not val.is_finite() or abs(val) > Decimal('1e18'):
         return None
-    r = round(val, 4)
-    if r == int(r) and abs(r) < 9.007e15:
-        return int(r)
-    return r
+    # Không làm tròn BCTC: các chữ số thập phân có thể là dữ liệu thật.
+    if val == val.to_integral_value() and abs(val) < Decimal('9.007e15'):
+        return int(val)
+    return val
+
+def exact_numeric_text(value):
+    """Canonical numeric text without changing significant digits or integer zeros."""
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip().replace('\u00a0', '').replace(' ', '')
+    if not text or text.lower() in {'nan', 'none', 'null', '-'}:
+        return None
+    negative = text.startswith('(') and text.endswith(')')
+    if negative:
+        text = text[1:-1]
+    text = text.replace('%', '').replace(',', '')
+    if text.count('.') > 1:
+        text = text.replace('.', '')
+    try:
+        number = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+    if not number.is_finite():
+        return None
+    if negative:
+        number = -number
+    # format(..., 'f') avoids scientific notation. Only fractional trailing zeros
+    # are insignificant; zeros to the left of the decimal point are never stripped.
+    result = format(number, 'f')
+    if '.' in result:
+        result = result.rstrip('0').rstrip('.')
+    return '0' if result in {'-0', ''} else result
 
 def clean_text(text):
     if text is None:
@@ -2449,18 +2485,13 @@ def apply_first_principles_cleaning_legacy(df):
     print("  [Tầng 5] Loại bỏ dòng trắng (Giá trị = 0) & Format số liệu (int64, không .0)...")
     df = df[df['Giá trị'] != 0]
 
-    vals = pd.to_numeric(df['Giá trị'], errors='coerce').round(4)
+    vals = pd.to_numeric(df['Giá trị'], errors='coerce')
     keep = vals.notna() & np.isfinite(vals) & (vals != 0)
     df = df.loc[keep].copy()
     vals = vals.loc[keep]
     if df.empty:
         return pd.DataFrame(columns=STANDARD_COLUMNS)
-    is_int = vals.eq(vals.round(0))
-    fmt = pd.Series('', index=df.index, dtype=object)
-    if is_int.any():
-        fmt.loc[is_int] = vals.loc[is_int].astype('int64').astype(str)
-    if (~is_int).any():
-        fmt.loc[~is_int] = vals.loc[~is_int].map(lambda f: format(f, '.4f').rstrip('0').rstrip('.'))
+    fmt = df['Giá trị'].map(exact_numeric_text)
     df['Giá trị'] = fmt
     df = df[df['Giá trị'].astype(str).str.strip().ne('')]
 
@@ -2492,6 +2523,9 @@ def apply_first_principles_cleaning(df):
     # Tier 1: schema, ticker allowlist, numeric/finite values.
     work["Mã chứng khoán"] = work["Mã chứng khoán"].fillna("").astype(str).str.strip().str.upper()
     work["Chỉ tiêu tiếng Việt"] = work["Chỉ tiêu tiếng Việt"].fillna("").astype(str).str.strip()
+    # Keep a canonical copy of the source number before pandas converts it to float.
+    # This copy is used for CSV output so large BCTC amounts do not lose digits.
+    work["_value_exact"] = work["Giá trị"].map(exact_numeric_text)
     work["Giá trị"] = pd.to_numeric(work["Giá trị"].astype(str).str.replace(",", "", regex=False).str.strip(), errors="coerce")
     work = work[work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS)]
     work = work[work["Chỉ tiêu tiếng Việt"].str.lower().ne("")]
@@ -2512,6 +2546,7 @@ def apply_first_principles_cleaning(df):
         mask = work["Chỉ tiêu tiếng Việt"].eq(label)
         if mask.any():
             work.loc[mask, "Giá trị"] = work.loc[mask, "Giá trị"].map(normalizer)
+            work.loc[mask, "_value_exact"] = work.loc[mask, "Giá trị"].map(exact_numeric_text)
     work = work.dropna(subset=["Giá trị"])
     work = work[work["Giá trị"].ne(0)]
     before_labels = len(work)
@@ -2590,8 +2625,9 @@ def apply_first_principles_cleaning(df):
         value = float(row["Giá trị"])
         if not math.isfinite(value) or value == 0:
             continue
-        value = round(value, 4)
-        formatted = str(int(value)) if value.is_integer() else format(value, ".4f").rstrip("0").rstrip(".")
+        formatted = row.get("_value_exact") or exact_numeric_text(value)
+        if formatted is None:
+            continue
         quality = row.get("_audit_status", "Một nguồn")
         if (row["Mã chứng khoán"], row["Ngày kỳ"]) in warning_periods:
             quality = "Cần đối chiếu BCTC" if quality == "Đã đối chiếu" else f"{quality}; lệch cân đối"
@@ -2969,6 +3005,8 @@ def main():
 
     _cleanup_temp_files()
 
+    # Preserve text values for the CSV before creating the numeric Parquet column.
+    exact_csv_values = df_clean['Giá trị'].map(exact_numeric_text)
     df_store = df_clean.copy()
     value_num = pd.to_numeric(
         df_store['Giá trị'].astype('string').str.replace(',', '', regex=False),
@@ -2997,10 +3035,7 @@ def main():
 
     # CSV duy trì dạng số gọn cho người đọc; Parquet lưu số thực để app/analytics dùng trực tiếp.
     df_csv = df_store.copy()
-    df_csv['Giá trị'] = value_num.map(
-        lambda value: str(int(value)) if float(value).is_integer()
-        else format(float(value), '.4f').rstrip('0').rstrip('.')
-    )
+    df_csv['Giá trị'] = exact_csv_values
 
     csv_tmp = csv_path + '.tmp'
     parquet_tmp = parquet_path + '.tmp'
