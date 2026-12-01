@@ -1,7 +1,8 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v24.5 (FIX PARQUET MIXED TYPES)
+FINEX VN STOCK DATABASE CRAWLER - v24.6 (QUARTER VIETNAMESE LABEL GATE)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
+  ✅ v24.6: Bổ sung từ điển Yahoo quarterly và cổng dịch bắt buộc trước khi xuất CSV/Parquet/Supabase.
   ✅ v24.5: Chuẩn hóa schema trước khi lưu; cột Giá trị là số float nhất quán trong Parquet,
      cột năm/count là số nguyên, cột văn bản luôn là chuỗi; CSV vẫn hiển thị gọn.
      Ghi hai file vào tệp tạm, chỉ thay file chính sau khi cả CSV và Parquet đều ghi thành công.
@@ -1355,6 +1356,26 @@ TRANSLATION_MAP.update({
     'FVTPL': 'Tài sản tài chính ghi nhận thông qua lãi lỗ (FVTPL)',
     'HTM': 'Các khoản đầu tư nắm giữ đến ngày đáo hạn (HTM)',
     'AFS': 'Tài sản tài chính sẵn sàng để bán (AFS)',
+})
+
+# Từ điển bổ sung theo các nhãn Yahoo quarterly thực tế còn thiếu trong báo cáo BVH.
+TRANSLATION_MAP.update({
+    'Amortization Cash Flow': 'Khấu hao và phân bổ trên báo cáo lưu chuyển tiền tệ',
+    'Current Deferred Assets': 'Tài sản hoãn lại ngắn hạn',
+    'Depreciation And Amortization In Income Statement': 'Khấu hao và phân bổ trên báo cáo kết quả kinh doanh',
+    'Depreciation Income Statement': 'Chi phí khấu hao trên báo cáo kết quả kinh doanh',
+    'Investmentin Financial Assets': 'Đầu tư vào tài sản tài chính',
+    'Investments In Other Ventures Under Equity Method': 'Đầu tư vào đơn vị khác theo phương pháp vốn chủ sở hữu',
+    'Net Foreign Currency Exchange Gain Loss': 'Lãi/lỗ thuần chênh lệch tỷ giá ngoại tệ',
+    'Net Income From Continuing Operations': 'Lợi nhuận sau thuế từ hoạt động tiếp tục',
+    'Net Policyholder Benefits And Claims': 'Chi phí quyền lợi và bồi thường bảo hiểm thuần',
+    'Non Current Deferred Assets': 'Tài sản hoãn lại dài hạn',
+    'Other Current Assets': 'Tài sản ngắn hạn khác',
+    'Other Non Operating Income Expenses': 'Thu nhập/chi phí ngoài hoạt động khác',
+    'Otherunder Preferred Stock Dividend': 'Cổ tức cổ phiếu ưu đãi và điều chỉnh khác',
+    'Pensionand Other Post Retirement Benefit Plans Current': 'Quỹ hưu trí và phúc lợi nhân viên ngắn hạn',
+    'Receivables Adjustments Allowances': 'Dự phòng và điều chỉnh các khoản phải thu',
+    'Rent Expense Supplemental': 'Chi phí thuê bổ sung',
 })
 
 # ==========================================
@@ -2747,7 +2768,7 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.5 (6 NGUỒN + 5 TẦNG + HOSE 120 + PARQUET FIX)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.6 (6 NGUỒN + 5 TẦNG + HOSE 120 + QUARTER VIETNAMESE GATE)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
