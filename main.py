@@ -1,7 +1,9 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v24.9 (CANONICAL PERIODS + PROVENANCE + LABEL SAFETY)
+FINEX VN STOCK DATABASE CRAWLER - v25.0 (PROVENANCE + ZERO-PRESERVING + EPS OUTLIER GATE)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
+  ✅ v25.0: Giữ số 0 hợp lệ, không để chỉ số dẫn xuất ghi đè số nguồn; gắn cờ EPS ngoại lệ;
+     bổ sung đối chiếu BCTC hợp nhất kiểm toán HAG 2016.
   ✅ v24.9: Chuẩn hóa kỳ quý trước đối chiếu/khử trùng; lưu nguyên provenance khi nạp mirror;
      gắn nguồn/trạng thái tường minh; tách nhãn Cash, Cash Financial và Cash Equivalents.
   ✅ v24.8: Đối chiếu thêm BCTC gốc online theo config/official_filings_manifest.csv;
@@ -29,7 +31,7 @@ Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu proven
   ✅ 🆕 BƯỚC 6.5: compute_derived_valuation_metrics() dùng pandas pivot + numpy tính
      EPS, BVPS, ROE, ROA, biên ròng/gộp, P/E, P/B, vốn hoá cho từng (mã, kỳ, ngày kỳ);
      np.errstate chống chia 0; CHỈ sinh dòng khi mẫu số khác 0 -> hết cảnh P/E=0, ROE=0;
-     dedup keep='last' nên chỉ số dẫn xuất ĐÈ lên giá trị 0/sai cũ.
+     chỉ số dẫn xuất chỉ bổ sung khi chưa có giá trị nguồn cùng khóa.
   ✅ 🆕 SUPABASE BỀN VỮNG (chặn ConnectionTerminated error_code:0 / GOAWAY):
      batch khởi đầu 200 (tự chia nửa khi lỗi, min 25), payload <=600KB/request,
      retry 6 lần backoff+jitter, TỰ TẠO CLIENT MỚI khi lỗi mạng, đổi client mỗi 40
@@ -40,7 +42,7 @@ Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu proven
   ✅ CHỈ LƯU ĐÚNG 2 FILE: data/vietnam_stock_database_tong_hop.csv + .parquet
      (coverage report chỉ chạy khi env COVERAGE_REPORT=true).
   ✅ GIỮ NGUYÊN: SKIP_VNDIRECT=true, quý yfinance 8 luồng, chỉ lấy BCTC HSX, không lấy chỉ số ^UPCOM,
-     BƯỚC 0->8, emergency save, dọn file tạm, purge Supabase dòng 0/rỗng/rác/Anh.
+     BƯỚC 0->8, emergency save, dọn file tạm; giữ số 0 hợp lệ, loại null/rác/nhãn Anh.
 ================================================================================
 """
 import os
@@ -1044,7 +1046,6 @@ def load_data_from_supabase():
         before = len(df)
         df['Giá trị'] = pd.to_numeric(df['Giá trị'], errors='coerce')
         df = df.dropna(subset=['Mã chứng khoán', 'Chỉ tiêu tiếng Việt', 'Giá trị'])
-        df = df[df['Giá trị'] != 0]
         df['Mã chứng khoán'] = df['Mã chứng khoán'].astype(str).str.strip().str.upper()
         df = df[~df['Mã chứng khoán'].isin(['', 'NAN', 'NONE', 'NULL'])]
         df['Loại báo cáo'] = df['Loại báo cáo'].map(lambda x: TRANSLATION_MAP.get(clean_text(x), clean_text(x)))
@@ -1102,7 +1103,7 @@ def upsert_to_supabase(df, batch_size=UPSERT_BATCH_START):
             if not ticker: continue
 
             val = pd.to_numeric(row['value'], errors='coerce')
-            if pd.isna(val) or val == 0: continue
+            if pd.isna(val) or not math.isfinite(float(val)): continue
 
             item = force_vietnamese_label(row['item_vn'], row['report_type'])
             if not item:
@@ -1201,7 +1202,7 @@ def upsert_to_supabase(df, batch_size=UPSERT_BATCH_START):
 def purge_supabase_bad_rows():
     client = init_supabase()
     if client is None: return
-    print("🧽 [SUPABASE] Purge dòng bẩn: value=0/NULL, item_vn rỗng/NULL, nhãn rác, nhãn Anh, nhãn [n]...")
+    print("🧽 [SUPABASE] Purge dòng bẩn: value NULL, item_vn rỗng/NULL, nhãn rác, nhãn Anh, nhãn [n]...")
     T = SUPABASE_TABLE
 
     def _run(label, fn):
@@ -1212,7 +1213,6 @@ def purge_supabase_bad_rows():
         except Exception as e:
             print(f"   ⚠️ {label}: {type(e).__name__}: {e}")
 
-    _run("value = 0",        lambda: client.table(T).delete().eq('value', 0).execute())
     _run("value NULL",       lambda: client.table(T).delete().is_('value', 'null').execute())
     _run("item_vn NULL",     lambda: client.table(T).delete().is_('item_vn', 'null').execute())
     _run("item_vn rỗng",     lambda: client.table(T).delete().eq('item_vn', '').execute())
@@ -2762,7 +2762,6 @@ def apply_first_principles_cleaning_legacy(df):
     df = df.copy()
     df['Giá trị'] = pd.to_numeric(df['Giá trị'].astype(str).str.replace(',', '').str.strip(), errors='coerce')
     df = df.dropna(subset=['Mã chứng khoán', 'Chỉ tiêu tiếng Việt', 'Giá trị'])
-    df = df[df['Giá trị'] != 0]
     df['Mã chứng khoán'] = df['Mã chứng khoán'].astype(str).str.strip().str.upper()
     df = df[~df['Mã chứng khoán'].isin(['', 'NAN', 'NONE', 'NULL'])]
     df = df[df['Chỉ tiêu tiếng Việt'].astype(str).str.strip().ne('')]
@@ -2780,10 +2779,9 @@ def apply_first_principles_cleaning_legacy(df):
         df.loc[m_mc, 'Giá trị'] = df.loc[m_mc, 'Giá trị'].map(norm_market_cap)
     before_unit = len(df)
     df = df.dropna(subset=['Giá trị'])
-    df = df[df['Giá trị'] != 0]
     if before_unit - len(df):
         print(f"  [Tầng 1b] 🆕 v22: loại {before_unit - len(df):,} dòng giá/SLCP/vốn hoá ngoài thang đơn vị.")
-    print(f"  [Tầng 1] Loại bỏ NULL/0 & ép kiểu số. Còn {len(df):,} dòng.")
+    print(f"  [Tầng 1] Loại NULL/NaN/Inf; giữ số 0 hợp lệ. Còn {len(df):,} dòng.")
 
     before2 = len(df)
     df, _ = sweep_labels(df)
@@ -2817,11 +2815,10 @@ def apply_first_principles_cleaning_legacy(df):
                 print("  [Tầng 4] ⚠️ Không đủ 3 cột để kiểm tra.")
         except Exception: pass
 
-    print("  [Tầng 5] Loại bỏ dòng trắng (Giá trị = 0) & Format số liệu (int64, không .0)...")
-    df = df[df['Giá trị'] != 0]
+    print("  [Tầng 5] Giữ số 0 hợp lệ và chuẩn hóa giá trị số...")
 
     vals = pd.to_numeric(df['Giá trị'], errors='coerce')
-    keep = vals.notna() & np.isfinite(vals) & (vals != 0)
+    keep = vals.notna() & np.isfinite(vals)
     df = df.loc[keep].copy()
     vals = vals.loc[keep]
     if df.empty:
@@ -2864,7 +2861,7 @@ def apply_first_principles_cleaning(df):
     work["Giá trị"] = pd.to_numeric(work["Giá trị"].astype(str).str.replace(",", "", regex=False).str.strip(), errors="coerce")
     work = work[work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS)]
     work = work[work["Chỉ tiêu tiếng Việt"].str.lower().ne("")]
-    work = work[work["Giá trị"].notna() & np.isfinite(work["Giá trị"]) & work["Giá trị"].ne(0)]
+    work = work[work["Giá trị"].notna() & np.isfinite(work["Giá trị"])]
     print(f"  [Tầng 1/5] Cấu trúc + danh mục + số hữu hạn: {len(work):,}/{before:,} dòng.")
     if work.empty:
         return empty
@@ -2883,7 +2880,6 @@ def apply_first_principles_cleaning(df):
             work.loc[mask, "Giá trị"] = work.loc[mask, "Giá trị"].map(normalizer)
             work.loc[mask, "_value_exact"] = work.loc[mask, "Giá trị"].map(exact_numeric_text)
     work = work.dropna(subset=["Giá trị"])
-    work = work[work["Giá trị"].ne(0)]
     before_labels = len(work)
     work, _ = sweep_labels(work)
     print(f"  [Tầng 2/5] Chuẩn đơn vị + VAS + nhãn: {len(work):,}/{before_labels:,} dòng.")
@@ -2941,6 +2937,10 @@ def apply_first_principles_cleaning(df):
     work["_priority"] = pd.to_numeric(work["_priority"], errors="coerce").fillna(99)
     work["_provider"] = work["_provider"].fillna("").astype(str).str.strip().replace("", "Không rõ nguồn · cần xác minh")
     work["_source"] = work["_source"].fillna("").astype(str).str.strip().replace("", "UNKNOWN")
+    missing_provider = work["_provider"].str.lower().isin({"unknown", "nan", "none", "null", "undefined"})
+    if missing_provider.any():
+        mapped_provider = work.loc[missing_provider, "_source"].map(SOURCE_REGISTRY)
+        work.loc[missing_provider, "_provider"] = mapped_provider.fillna("Không rõ nguồn · cần xác minh")
     independent_sources = {"VN_FINANCIAL", "YFINANCE", "YF_QUARTER", "VNDIRECT_BCTC", "OFFICIAL_FILING"}
     work = work.sort_values(["_priority", "_fetched_at"], ascending=[True, False], kind="stable")
     audit_rows = []
@@ -2994,7 +2994,7 @@ def apply_first_principles_cleaning(df):
     output_rows = []
     for row in work.to_dict("records"):
         value = float(row["Giá trị"])
-        if not math.isfinite(value) or value == 0:
+        if not math.isfinite(value):
             continue
         formatted = row.get("_value_exact") or exact_numeric_text(value)
         if formatted is None:
@@ -3011,6 +3011,12 @@ def apply_first_principles_cleaning(df):
         item["Thời điểm cào UTC"] = str(row.get("_fetched_at", ""))
         if item["Nguồn dữ liệu"] == "Không rõ nguồn · cần xác minh":
             quality = f"{quality}; thiếu nguồn gốc"
+        if (str(row.get("_source", "")).strip().upper() == "DAILY"
+                and "mirror" in item["Nguồn dữ liệu"].lower()):
+            quality = f"{quality}; kế thừa từ mirror, chưa xác minh nguồn gốc ban đầu"
+        metric_name = str(item.get("Chỉ tiêu tiếng Việt", "")).strip().lower()
+        if metric_name in {"lãi cơ bản trên cổ phiếu", "lãi suy giảm trên cổ phiếu"} and abs(value) > 1_000_000:
+            quality = f"{quality}; EPS ngoại lệ >1.000.000 đồng/cp, cần kiểm tra BCTC gốc"
         item["Trạng thái kiểm tra"] = quality
         item["Số nguồn đối chiếu"] = int(row.get("_audit_count", 1))
         output_rows.append(item)
@@ -3060,7 +3066,7 @@ def compute_derived_valuation_metrics(df):
         if not required.issubset(d.columns):
             return []
         d['Giá trị số'] = pd.to_numeric(d['Giá trị'], errors='coerce')
-        d = d[np.isfinite(d['Giá trị số']) & (d['Giá trị số'] != 0)]
+        d = d[np.isfinite(d['Giá trị số'])]
         if d.empty:
             return []
 
@@ -3102,7 +3108,7 @@ def compute_derived_valuation_metrics(df):
         # Core per-share values. Reject implausible EPS/BVPS rather than propagating
         # unit errors into a web valuation (e.g. market cap or millions treated as VND).
         eps = np.array([_bounded_ratio(income[i], shares[i], abs_limit=1_000_000) for i in range(len(idx))])
-        bvps = np.array([_bounded_ratio(equity[i], shares[i], abs_limit=100_000_000) for i in range(len(idx))])
+        bvps = np.array([_bounded_ratio(equity[i], shares[i], abs_limit=500_000) for i in range(len(idx))])
         roe = np.array([_bounded_ratio(income[i], equity[i], scale=100, abs_limit=300) for i in range(len(idx))])
         roa = np.array([_bounded_ratio(income[i], assets[i], scale=100, abs_limit=100) for i in range(len(idx))])
         net_margin = np.array([_bounded_ratio(income[i], revenue[i], scale=100, abs_limit=500) for i in range(len(idx))])
@@ -3126,7 +3132,7 @@ def compute_derived_valuation_metrics(df):
             company_name, sector_name = get_company_profile(symbol)
             for label, values, digits in outputs:
                 value = values[i]
-                if not np.isfinite(value) or value == 0:
+                if not np.isfinite(value):
                     continue
                 clean_value = int(round(float(value))) if digits == 0 else round(float(value), digits)
                 records.append({'Mã chứng khoán': symbol, 'Tên doanh nghiệp': company_name, 'Tên ngành': sector_name,
@@ -3178,7 +3184,7 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v24.9 (HOSE 120 + DEDUP + LABEL/PROVENANCE FIX)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.0 (HOSE 120 + PROVENANCE + ZERO-PRESERVING)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
@@ -3347,7 +3353,8 @@ def main():
             df_der["Trạng thái kiểm tra"] = "Giá trị dẫn xuất · kiểm tra công thức"
             df_der["Số nguồn đối chiếu"] = 0
             df_all = pd.concat([df_clean.reindex(columns=OUTPUT_COLUMNS), df_der.reindex(columns=OUTPUT_COLUMNS)], ignore_index=True)
-            df_all = df_all.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='last')
+            # Dữ liệu nguồn đứng trước; chỉ số dẫn xuất chỉ bù khóa còn thiếu.
+            df_all = df_all.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='first')
             df_clean = df_all[OUTPUT_COLUMNS]
             print(f"  ✅ [BƯỚC 6.5] Gộp chỉ số dẫn xuất -> tổng {len(df_clean):,} dòng.")
 
@@ -3371,6 +3378,20 @@ def main():
         missing_source = df_clean['Nguồn dữ liệu'].fillna('').astype(str).str.strip().eq('').sum()
         if missing_source:
             raise RuntimeError(f"Chặn xuất dữ liệu: còn {int(missing_source):,} dòng thiếu nguồn dữ liệu.")
+        missing_status = df_clean['Trạng thái kiểm tra'].fillna('').astype(str).str.strip().eq('').sum()
+        if missing_status:
+            raise RuntimeError(f"Chặn xuất dữ liệu: còn {int(missing_status):,} dòng thiếu trạng thái kiểm tra.")
+        unknown_source = df_clean['Nguồn dữ liệu'].astype(str).str.contains(
+            'không rõ nguồn|chưa xác minh', case=False, regex=True, na=False
+        )
+        needs_review = df_clean['Trạng thái kiểm tra'].astype(str).str.contains(
+            'cần đối chiếu|lệch cân đối|ngoại lệ|chưa xác minh|chưa đối chiếu',
+            case=False, regex=True, na=False
+        )
+        print(
+            f"  🔎 Audit cuối: nguồn chưa rõ={int(unknown_source.sum()):,}; "
+            f"dòng cần rà={int(needs_review.sum()):,}; status trống=0."
+        )
 
     # Không thay dữ liệu tốt đã có bằng một lượt cào rỗng/thiếu phủ.
     stock_rows = df_clean[df_clean["Mã chứng khoán"].isin(HOSE_TICKER_SET)] if not df_clean.empty else df_clean
