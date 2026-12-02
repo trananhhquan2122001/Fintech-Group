@@ -755,6 +755,43 @@ jobs:
               sb = create_client(os.environ['SUPABASE_URL'], os.environ['SUPABASE_KEY'])
 
           df = pd.read_csv('data/vietnam_stock_database_tong_hop.csv', low_memory=False)
+          # CSV có thể được rút gọn để nằm dưới giới hạn GitHub. Hồ sơ doanh nghiệp
+          # đầy đủ luôn còn trong Parquet; khôi phục tên/ngành trước khi gửi Supabase.
+          profile_fields = {'Tên doanh nghiệp': 'company_name', 'Tên ngành': 'sector'}
+          missing_profile_fields = [c for c in profile_fields if c not in df.columns]
+          blank_profile_fields = [
+              c for c in profile_fields if c in df.columns and df[c].fillna('').astype(str).str.strip().eq('').any()
+          ]
+          if missing_profile_fields or blank_profile_fields:
+              parquet_path = 'data/vietnam_stock_database.parquet'
+              if not os.path.exists(parquet_path):
+                  raise RuntimeError(
+                      'CSV gọn thiếu tên doanh nghiệp/ngành và không tìm thấy Parquet đầy đủ để bổ sung.'
+                  )
+              profile = pd.read_parquet(
+                  parquet_path,
+                  columns=['Mã chứng khoán', 'Tên doanh nghiệp', 'Tên ngành']
+              )
+              profile['Mã chứng khoán'] = profile['Mã chứng khoán'].astype(str).str.strip().str.upper()
+              profile = profile.dropna(subset=['Mã chứng khoán'])
+              profile = profile.drop_duplicates(subset=['Mã chứng khoán'], keep='last').set_index('Mã chứng khoán')
+              if 'Mã chứng khoán' not in df.columns:
+                  raise RuntimeError('CSV thiếu cột Mã chứng khoán nên không thể nối hồ sơ từ Parquet.')
+              tickers_for_profile = df['Mã chứng khoán'].astype(str).str.strip().str.upper()
+              for field in profile_fields:
+                  profile_values = tickers_for_profile.map(profile[field])
+                  if field not in df.columns:
+                      df[field] = profile_values
+                  else:
+                      blank = df[field].isna() | df[field].astype(str).str.strip().eq('')
+                      df.loc[blank, field] = profile_values.loc[blank]
+              still_missing = [
+                  c for c in profile_fields
+                  if c not in df.columns or df[c].isna().any() or df[c].astype(str).str.strip().eq('').any()
+              ]
+              if still_missing:
+                  raise RuntimeError(f'Không khôi phục đủ hồ sơ doanh nghiệp/ngành từ Parquet: {still_missing}')
+              print(f'🧩 Khôi phục {missing_profile_fields or blank_profile_fields} từ Parquet trước khi đồng bộ Supabase.')
           col_map = {
               'Mã chứng khoán': 'ticker', 'Tên doanh nghiệp': 'company_name', 'Tên ngành': 'sector',
               'Loại báo cáo': 'report_type', 'Loại kỳ': 'period_type', 'Năm': 'year',
