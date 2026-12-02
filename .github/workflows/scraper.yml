@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v22.9 (OFFICIAL FILING RECONCILIATION)
+# Financial Data Scraper Pipeline — v23.0 (SOURCE QUALITY + ZERO-PRESERVING)
 # ============================================================================
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
@@ -12,11 +12,14 @@
 # ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
 # ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
 # ✅ Đọc danh mục từ raw_tickers (bản cũ) hoặc HOSE_TICKERS_120 (crawler v24.4/v24.5).
-# ✅ Parquet giữ đủ provenance; CSV rút gọn cột audit nếu gần chạm giới hạn GitHub 99 MiB.
-# ✅ Supabase chỉ nhận 9 cột schema chuẩn; lỗi API cố định in mã/chi tiết và dừng ngay, không retry hàng nghìn batch.
+# ✅ Parquet/CSV giữ provenance cốt lõi; CSV chỉ bỏ cột verbose khi gần chạm giới hạn GitHub 99 MiB.
+# ✅ Supabase mặc định nhận 9 cột schema chuẩn; có thể bật lưu provenance sau khi áp dụng SQL migration.
 # ✅ CSV giữ số nguyên VND không có đuôi .0; số có phần lẻ giữ dấu chấm và phần lẻ thật. Parquet vẫn là số để tính toán.
 # ✅ BCTC gốc: cài PyMuPDF, đọc danh sách URL chính thức trong config/official_filings_manifest.csv;
 #    không có URL thì ghi Chưa đối chiếu báo cáo gốc, không coi mirror/Supabase là nguồn độc lập.
+# ✅ v23.0: giữ số 0 tài chính hợp lệ; không xóa cột nguồn/trạng thái/count khi rút gọn CSV;
+#    gắn nhãn nguồn chưa rõ và cảnh báo thay vì tự nhận đó là dữ liệu đã xác minh.
+# ✅ v23.0: so sánh EPS HAG 2016 với BCTC hợp nhất kiểm toán do HAGL công bố.
 # ✅ Nhãn Yahoo quý đi qua force_vietnamese_label và cổng dịch cuối; loại nhãn không dịch được, không để tiếng Anh lọt ra file.
 # ============================================================================
 name: Financial Data Scraper Pipeline
@@ -201,7 +204,7 @@ jobs:
                           series = tbl[col_dt].dropna()
                           for item_label, val in series.items():
                               v_num = pd.to_numeric(val, errors='coerce')
-                              if pd.isna(v_num) or not np.isfinite(float(v_num)) or float(v_num) == 0.0:
+                              if pd.isna(v_num) or not np.isfinite(float(v_num)):
                                   continue
                               metric_vn = finex_dictionary.force_vietnamese_label(str(item_label).strip(), rep_name)
                               if not metric_vn:
@@ -216,6 +219,9 @@ jobs:
                               if 'Ngày kỳ' in row: row['Ngày kỳ'] = rep_date_str
                               if 'Chỉ tiêu tiếng Việt' in row: row['Chỉ tiêu tiếng Việt'] = metric_vn
                               if 'Giá trị' in row: row['Giá trị'] = float(v_num)
+                              if 'Nguồn dữ liệu' in row: row['Nguồn dữ liệu'] = 'Yahoo Finance via yfinance'
+                              if 'Trạng thái kiểm tra' in row: row['Trạng thái kiểm tra'] = 'Một nguồn độc lập; chưa đối chiếu báo cáo gốc'
+                              if 'Số nguồn đối chiếu' in row: row['Số nguồn đối chiếu'] = 1
                               rows.append(row)
               except Exception as e:
                   print(f'  ⚠️ {tk}: {type(e).__name__}')
@@ -299,7 +305,7 @@ jobs:
                   return number
 
               parsed = df['Giá trị'].map(exact_number)
-              mask = parsed.map(lambda x: x is not None and x != 0)
+              mask = parsed.map(lambda x: x is not None)
               df = df[mask].copy()
               def exact_text(number):
                   text = format(number, 'f')
@@ -431,8 +437,8 @@ jobs:
           for date,bar in history.iterrows():
               for key,label in names.items():
                   value=pd.to_numeric(bar.get(key),errors='coerce')
-                  if pd.notna(value) and np.isfinite(value) and value>0:
-                      rows.append({'Mã chứng khoán':'VN-INDEX','Tên doanh nghiệp':'Chỉ số VN-INDEX','Tên ngành':'Chỉ số thị trường','Loại báo cáo':'Chỉ số thị trường OHLCV','Loại kỳ':'Ngày','Năm':int(date.year),'Ngày kỳ':date.strftime('%Y-%m-%d'),'Chỉ tiêu tiếng Việt':label,'Giá trị':float(value)})
+                  if pd.notna(value) and np.isfinite(value) and (value>0 if key != 'volume' else value>=0):
+                      rows.append({'Mã chứng khoán':'VN-INDEX','Tên doanh nghiệp':'Chỉ số VN-INDEX','Tên ngành':'Chỉ số thị trường','Loại báo cáo':'Chỉ số thị trường OHLCV','Loại kỳ':'Ngày','Năm':int(date.year),'Ngày kỳ':date.strftime('%Y-%m-%d'),'Chỉ tiêu tiếng Việt':label,'Giá trị':float(value),'Nguồn dữ liệu':str(provider),'Trạng thái kiểm tra':'Một nguồn dữ liệu OHLCV; chưa đối chiếu độc lập','Số nguồn đối chiếu':1})
           if not rows: raise RuntimeError('Nguồn có dữ liệu nhưng không tạo được hàng OHLCV.')
           df=pd.concat([df,pd.DataFrame(rows)],ignore_index=True)
           df.to_csv(csv,index=False,encoding='utf-8-sig'); df.to_parquet(parquet,index=False,engine='pyarrow',compression='snappy')
@@ -472,6 +478,23 @@ jobs:
               print(f'❌ Thiếu cột bắt buộc: {missing}')
               sys.exit(1)
 
+          # Không để trống provenance: ghi rõ các dòng cũ chưa rõ nguồn, không gán nguồn giả.
+          for column, default in (
+              ('Nguồn dữ liệu', 'Không rõ nguồn · cần xác minh'),
+              ('Trạng thái kiểm tra', 'Chưa đối chiếu độc lập; nguồn gốc chưa xác minh'),
+          ):
+              if column not in df.columns:
+                  df[column] = default
+              else:
+                  values = df[column].fillna('').astype(str).str.strip()
+                  df[column] = values.mask(values.eq(''), default)
+          if 'Số nguồn đối chiếu' not in df.columns:
+              df['Số nguồn đối chiếu'] = 0
+          df['Số nguồn đối chiếu'] = pd.to_numeric(df['Số nguồn đối chiếu'], errors='coerce').fillna(0).astype('int64')
+          unknown_source_count = int(df['Nguồn dữ liệu'].astype(str).str.contains('không rõ nguồn|chưa xác minh', case=False, regex=True).sum())
+          blank_status_count = int(df['Trạng thái kiểm tra'].fillna('').astype(str).str.strip().eq('').sum())
+          print(f'🔎 Provenance: {len(df)-unknown_source_count:,} dòng có tên nguồn; {unknown_source_count:,} dòng chưa rõ nguồn; trạng thái trống={blank_status_count}.')
+
           # Chuẩn hóa toàn bộ nhãn sau khi đã gộp nguồn chính và bước bù quý Yahoo.
           raw_labels = df['Chỉ tiêu tiếng Việt'].fillna('').astype(str)
           report_types = df['Loại báo cáo'].fillna('').astype(str)
@@ -492,7 +515,8 @@ jobs:
           dedup_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
           dedup_keys = [column for column in dedup_keys if column in df.columns]
           before_dedup = len(df)
-          df = df.drop_duplicates(subset=dedup_keys, keep='last')
+          # Dòng main.py đã qua chọn nguồn ưu tiên; dữ liệu bù quý chỉ lấp dòng thiếu.
+          df = df.drop_duplicates(subset=dedup_keys, keep='first')
           print(f'🌐 Cổng từ điển: chuẩn hóa {translated_count:,} nhãn; loại {rejected_count:,} nhãn rỗng/không dịch; gộp trùng {before_dedup-len(df):,} dòng.')
 
           total = len(df)
@@ -511,9 +535,11 @@ jobs:
           zero_count = int((val_num == 0).sum())
           print(f'🔍 Kiểm tra sạch: null={null_count} | zero={zero_count}')
 
-          if null_count > 0 or zero_count > 0:
-              print('❌ Vẫn còn dòng trống hoặc giá trị bằng 0')
+          if null_count > 0:
+              print('❌ Vẫn còn giá trị thiếu hoặc không phải số')
               sys.exit(1)
+          if zero_count:
+              print(f'ℹ️ Giữ {zero_count:,} giá trị 0 hợp lệ; không xem số 0 là dữ liệu lỗi.')
           # Biểu đồ nến chỉ được cập nhật bằng OHLC thật của VN-Index.
           ticker_col = df['Mã chứng khoán'].astype(str).str.strip().str.upper()
           index_df = df[ticker_col.isin(['VN-INDEX', 'VNINDEX'])].copy()
@@ -569,19 +595,18 @@ jobs:
                   text = text.rstrip('0').rstrip('.')
               return text
 
-          # CSV vẫn đủ cột dữ liệu chính; Parquet giữ provenance đầy đủ và cột Giá trị dạng số.
+          # Giữ nguồn/trạng thái/count trong CSV và provenance đầy đủ trong Parquet.
           compact_csv = df.drop(columns=['Nguồn đối chiếu', 'Thời điểm cào UTC'], errors='ignore')
           compact_csv['Giá trị'] = [format_exact_number(v) for v in raw_value_text]
           compact_csv.to_csv(csv_path, index=False, encoding='utf-8-sig')
           csv_mb = os.path.getsize(csv_path) / 1024 / 1024
           print(f'📄 CSV: {csv_mb:.1f} MB')
           if csv_mb >= 99.0:
-              # Nếu vẫn lớn, bỏ thêm các cột audit ngắn; Parquet vẫn giữ bản đầy đủ.
-              audit_cols = ['Nguồn dữ liệu', 'Trạng thái kiểm tra', 'Số nguồn đối chiếu']
-              compact_csv = compact_csv.drop(columns=audit_cols, errors='ignore')
+              # Không xóa provenance lõi; chỉ rút gọn các cột audit dài phía trên.
+              print('📦 CSV còn vượt ngưỡng; giữ nguyên nguồn/trạng thái/count rồi ghi lại.')
               compact_csv.to_csv(csv_path, index=False, encoding='utf-8-sig')
               csv_mb = os.path.getsize(csv_path) / 1024 / 1024
-              print(f'📄 CSV sau khi rút gọn audit: {csv_mb:.1f} MB; audit đầy đủ vẫn có trong Parquet.')
+              print(f'📄 CSV sau khi rút gọn audit dài: {csv_mb:.1f} MB; provenance lõi vẫn có trong CSV.')
           if csv_mb >= 99.0:
               print('❌ CSV vẫn vượt ngưỡng 99 MB sau khi rút gọn; giữ workflow ở trạng thái lỗi để không push file quá giới hạn.')
               sys.exit(1)
@@ -702,6 +727,8 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          # Set true only after applying outputs/supabase_finex_provenance_migration.sql.
+          SUPABASE_STORE_PROVENANCE: "false"
         run: |
           set -e
           python << 'PYEOF'
@@ -727,14 +754,24 @@ jobs:
           missing_columns = [column for column in col_map if column not in df.columns]
           if missing_columns:
               raise RuntimeError(f'CSV thiếu cột cần cho Supabase: {missing_columns}')
-          # CSV v24.4+ có thêm provenance; chỉ gửi đúng cột đã tồn tại trong schema bảng.
-          df = df[list(col_map.keys())].rename(columns=col_map)
+          provenance_map = {
+              'Nguồn dữ liệu': 'source_name', 'Nguồn đối chiếu': 'source_crosscheck',
+              'Thời điểm cào UTC': 'retrieved_at_utc', 'Trạng thái kiểm tra': 'quality_status',
+              'Số nguồn đối chiếu': 'source_count',
+          }
+          store_provenance = os.environ.get('SUPABASE_STORE_PROVENANCE', 'false').strip().lower() in ('1','true','yes','y')
+          selected_columns = list(col_map)
+          if store_provenance:
+              missing_provenance = [column for column in provenance_map if column not in df.columns]
+              if missing_provenance:
+                  raise RuntimeError(f'Bật lưu provenance nhưng CSV thiếu cột: {missing_provenance}')
+              selected_columns += list(provenance_map)
+          df = df[selected_columns].rename(columns={**col_map, **provenance_map})
           df = df.dropna(subset=['ticker', 'value'])
           df['ticker'] = df['ticker'].astype(str).str.strip().str.upper()
           df = df[df['ticker'] != 'NAN']
           df['value'] = pd.to_numeric(df['value'], errors='coerce')
           df = df.dropna(subset=['value'])
-          df = df[df['value'] != 0]
           df['year'] = pd.to_numeric(df.get('year'), errors='coerce').fillna(datetime.now().year).astype(int)
           for col in ['company_name', 'sector', 'report_type', 'period_type', 'report_date', 'item_vn']:
               if col in df.columns:
