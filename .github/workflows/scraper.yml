@@ -12,13 +12,14 @@
 # ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
 # ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
 # ✅ Đọc danh mục từ raw_tickers (bản cũ) hoặc HOSE_TICKERS_120 (crawler v24.4/v24.5).
-# ✅ Parquet/CSV giữ provenance cốt lõi; CSV chỉ bỏ cột verbose khi gần chạm giới hạn GitHub 99 MiB.
+# ✅ Parquet giữ đầy đủ provenance; CSV luôn giữ nguồn/trạng thái và tự gọn tên/ngành/count khi gần giới hạn GitHub.
 # ✅ Supabase mặc định nhận 9 cột schema chuẩn; có thể bật lưu provenance sau khi áp dụng SQL migration.
 # ✅ CSV giữ số nguyên VND không có đuôi .0; số có phần lẻ giữ dấu chấm và phần lẻ thật. Parquet vẫn là số để tính toán.
 # ✅ BCTC gốc: cài PyMuPDF, đọc danh sách URL chính thức trong config/official_filings_manifest.csv;
 #    không có URL thì ghi Chưa đối chiếu báo cáo gốc, không coi mirror/Supabase là nguồn độc lập.
-# ✅ v23.0: giữ số 0 tài chính hợp lệ; không xóa cột nguồn/trạng thái/count khi rút gọn CSV;
-#    gắn nhãn nguồn chưa rõ và cảnh báo thay vì tự nhận đó là dữ liệu đã xác minh.
+# ✅ v23.0: giữ số 0 tài chính hợp lệ; CSV luôn giữ nguồn/trạng thái, có thể bỏ count/tên ngành/tên doanh nghiệp khi cần gọn;
+#    Parquet giữ đầy đủ schema/provenance; nguồn chưa rõ được đánh dấu cần xác minh.
+# ✅ v25.0: giới hạn CSV ở 94 MiB (dưới ngưỡng 100 MB của GitHub), không lặp lại thao tác ghi cùng một schema.
 # ✅ v23.0: so sánh EPS HAG 2016 với BCTC hợp nhất kiểm toán do HAGL công bố.
 # ✅ Nhãn Yahoo quý đi qua force_vietnamese_label và cổng dịch cuối; loại nhãn không dịch được, không để tiếng Anh lọt ra file.
 # ============================================================================
@@ -595,21 +596,29 @@ jobs:
                   text = text.rstrip('0').rstrip('.')
               return text
 
-          # Giữ nguồn/trạng thái/count trong CSV và provenance đầy đủ trong Parquet.
-          compact_csv = df.drop(columns=['Nguồn đối chiếu', 'Thời điểm cào UTC'], errors='ignore')
+          # Giữ CSV dễ đọc khi vừa giới hạn; Parquet luôn chứa schema/provenance đầy đủ.
+          # GitHub giới hạn file 100 MB theo hệ thập phân; đặt trần 94 MiB để có khoảng an toàn.
+          csv_limit_bytes = 94 * 1024 * 1024
+          compact_csv = df.drop(columns=['Nguồn đối chiếu', 'Thời điểm cào UTC'], errors='ignore').copy()
           compact_csv['Giá trị'] = [format_exact_number(v) for v in raw_value_text]
-          compact_csv.to_csv(csv_path, index=False, encoding='utf-8-sig')
-          csv_mb = os.path.getsize(csv_path) / 1024 / 1024
-          print(f'📄 CSV: {csv_mb:.1f} MB')
-          if csv_mb >= 99.0:
-              # Không xóa provenance lõi; chỉ rút gọn các cột audit dài phía trên.
-              print('📦 CSV còn vượt ngưỡng; giữ nguyên nguồn/trạng thái/count rồi ghi lại.')
-              compact_csv.to_csv(csv_path, index=False, encoding='utf-8-sig')
-              csv_mb = os.path.getsize(csv_path) / 1024 / 1024
-              print(f'📄 CSV sau khi rút gọn audit dài: {csv_mb:.1f} MB; provenance lõi vẫn có trong CSV.')
-          if csv_mb >= 99.0:
-              print('❌ CSV vẫn vượt ngưỡng 99 MB sau khi rút gọn; giữ workflow ở trạng thái lỗi để không push file quá giới hạn.')
-              sys.exit(1)
+          compact_csv.to_csv(csv_path, index=False, encoding='utf-8-sig', lineterminator='\n')
+          csv_bytes = os.path.getsize(csv_path)
+          print(f'📄 CSV ban đầu: {csv_bytes / 1024 / 1024:.1f} MiB ({csv_bytes / 1_000_000:.1f} MB)')
+          if csv_bytes > csv_limit_bytes:
+              # Fallback CSV gọn: vẫn giữ ticker, kỳ, chỉ tiêu, giá trị và nhãn nguồn/trạng thái.
+              # Tên doanh nghiệp/ngành có thể tra từ ticker; Parquet vẫn giữ đủ mọi cột gốc.
+              print('📦 CSV vượt trần an toàn; tạo bản gọn, giữ nguồn và trạng thái kiểm tra.')
+              compact_csv = compact_csv.drop(
+                  columns=['Số nguồn đối chiếu', 'Tên doanh nghiệp', 'Tên ngành'], errors='ignore'
+              )
+              compact_csv.to_csv(csv_path, index=False, encoding='utf-8-sig', lineterminator='\n')
+              csv_bytes = os.path.getsize(csv_path)
+              print(f'📄 CSV gọn: {csv_bytes / 1024 / 1024:.1f} MiB ({csv_bytes / 1_000_000:.1f} MB); Parquet vẫn đầy đủ.')
+          if csv_bytes > csv_limit_bytes:
+              raise RuntimeError(
+                  f'CSV vẫn vượt ngưỡng an toàn 94 MiB ({csv_bytes / 1_000_000:.1f} MB) sau khi gọn; '
+                  'giữ workflow ở trạng thái lỗi để không push file quá giới hạn.'
+              )
 
           if os.path.exists(pq_path):
               print(f'💾 Parquet: {os.path.getsize(pq_path)/1024/1024:.1f} MB')
