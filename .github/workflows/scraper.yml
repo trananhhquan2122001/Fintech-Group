@@ -1,12 +1,11 @@
 # ============================================================================
 # Financial Data Scraper Pipeline — v25.1 (SOURCE QUALITY + ZERO-PRESERVING + PROFILE-FAILSAFE)
 # ============================================================================
-# ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
+# ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
-#           + bỏ git-auto-commit-action, dùng git thuần (chỉ commit đúng 2 file)
 # ✅ FIX 3: chặn pandas 3.x (<3) + numpy <2.3 để đúng tuyến code đã kiểm chứng
 # ✅ FIX 4: Supabase sync batch 800 -> 200 + retry + đổi client (hết ConnectionTerminated)
-# ✅ FIX 5: vũ trụ mã lấy trực tiếp từ main.py; quality gate động 95% (122 mã -> tính tự động từ danh sách main.py), báo rõ mã thiếu
+# ✅ FIX 5: vũ trụ mã lấy trực tiếp từ main.py; quality gate động 95%
 # ✅ VN-INDEX: xác thực tối thiểu 20 phiên OHLC thật, không commit nếu dữ liệu quá cũ hoặc thiếu cột.
 # ✅ Giữ nguyên: bỏ VNDirect BCTC, quét Quý đa luồng, clean/verify, HF + Supabase
 # ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
@@ -23,18 +22,14 @@
 # ✅ v23.0: so sánh EPS HAG 2016 với BCTC hợp nhất kiểm toán do HAGL công bố.
 # ✅ Nhãn Yahoo quý đi qua force_vietnamese_label và cổng dịch cuối; loại nhãn không dịch được, không để tiếng Anh lọt ra file.
 # ----------------------------------------------------------------------------
-# 🆕 v25.1 — SỬA TRIỆT để lỗi "Không khôi phục đủ hồ sơ doanh nghiệp/ngành từ Parquet"
-# ✅ FIX 6 (TẦNG 1 - NGUỒN): bước 2b không bao giờ sinh Tên doanh nghiệp/Tên ngành rỗng;
-#    meta_map chọn giá trị KHÁC RỖNG đầu tiên, thiếu thì gọi thẳng main.get_company_profile().
-# ✅ FIX 7 (CHUẨN KỲ): bước 2b ghi 'Loại kỳ' = 'Quý' (đúng chuẩn canonical của main.py)
-#    thay vì 'Quý 3' -> dedup đúng khóa, hết dòng quý trùng/kỳ lệch đẩy vào Supabase.
-# ✅ FIX 8 (TẦNG 2 - VERIFY): tự vá mọi ô tên/ngành rỗng TRƯỚC khi ghi Parquet,
-#    giữ đúng hồ sơ VN-INDEX; Parquet luôn là nguồn hồ sơ đầy đủ, không còn chuỗi rỗng.
-# ✅ FIX 9 (TẦNG 3 - SYNC): bỏ drop_duplicates(keep='last') (thủ phạm lấy đúng dòng rỗng);
-#    chọn giá trị KHÁC RỖNG đầu tiên theo ticker + chuẩn hóa tên cột NFC/strip.
-# ✅ FIX 10 (FAILSAFE): còn ô trống sau khi nối Parquet -> fallback từ điển main.py,
-#    chỉ báo cáo số dòng đã vá, KHÔNG ném RuntimeError giết job vì một ô hồ sơ trống.
+# 🆕 v25.1.1 — SỬA TRIỆT để lỗi "Không khôi phục đủ hồ sơ" VÀ LỖI SUPABASE 21000
+# ✅ FIX 6 (TẦNG 1 - NGUỒN): bước 2b không bao giờ sinh Tên doanh nghiệp/Tên ngành rỗng.
+# ✅ FIX 7 (CHUẨN KỲ): bước 2b ghi 'Loại kỳ' = 'Quý' (đúng chuẩn canonical của main.py).
+# ✅ FIX 8 (TẦNG 2 - VERIFY): tự vá mọi ô tên/ngành rỗng TRƯỚC khi ghi Parquet.
+# ✅ FIX 9 (TẦNG 3 - SYNC): bỏ drop_duplicates(keep='last') ở tầng profile, chọn giá trị KHÁC RỖNG đầu tiên.
+# ✅ FIX 10 (FAILSAFE): còn ô trống sau khi nối Parquet -> fallback từ điển main.py, KHÔNG ném RuntimeError.
 # ✅ FIX 11: làm sạch NaN/inf trong payload Supabase (tránh JSON NaN khi bật provenance).
+# ✅ FIX 21000: DEDUPLICATE CỨNG trên đúng bộ khóa `on_conflict` TRƯỚC KHI chia batch, đảm bảo PostgreSQL không bao giờ báo lỗi "affect row a second time".
 # ============================================================================
 name: Financial Data Scraper Pipeline
 
@@ -77,7 +72,7 @@ jobs:
             requirements.txt
             **/requirements*.txt
 
-      # ✅ FIX cloudscraper: ==1.2.71 (1.2.72 không tồn tại); chặn pandas 3 / numpy 2.3+
+      # ✅ FIX cloudscraper: ==1.2.71; chặn pandas 3 / numpy 2.3+
       - name: Install Dependencies
         run: |
           set -e
@@ -183,15 +178,12 @@ jobs:
           tickers = sorted(ticker_set)
           print(f'🎯 Quét Quý đa luồng cho {len(tickers)} mã trong danh sách chính...')
 
-          # 🆕 FIX 6: helper chọn giá trị KHÁC RỖNG đầu tiên (chuỗi '' không phải NaN nên
-          # dropna() của bản cũ vẫn lấy trúng ô rỗng -> sinh hồ sơ trống).
           def first_nonblank(series):
               s = series.fillna('').astype(str).str.strip()
               s = s[~s.str.lower().isin(['', 'nan', 'none', 'null'])]
               return s.iloc[0] if len(s) else ''
 
           def profile_for(tk):
-              """Hồ sơ chuẩn từ main.py; giữ đúng nhãn riêng của VN-INDEX."""
               t = str(tk or '').strip().upper()
               if t in ('VN-INDEX', 'VNINDEX'):
                   return 'Chỉ số VN-INDEX', 'Chỉ số thị trường'
@@ -215,7 +207,6 @@ jobs:
           ]
 
           def fetch_one_ticker(tk):
-              # 🆕 FIX 6: không bao giờ để ('', '') — thiếu là lấy từ điển main.py ngay.
               comp, sec = meta_map.get(tk, ('', ''))
               fallback_name, fallback_sector = profile_for(tk)
               comp = comp if str(comp).strip() else fallback_name
@@ -235,8 +226,6 @@ jobs:
                           if pd.isna(dt_obj):
                               continue
                           q_num = (dt_obj.month - 1) // 3 + 1
-                          # 🆕 FIX 7: canonical 'Quý' khớp main.py (Ngày kỳ đã mang thông tin quý),
-                          # tránh tạo khóa trùng lêch chuẩn 'Quý 3' vs 'Quý'.
                           period_label = 'Quý'
                           rep_date_str = dt_obj.strftime('%Y-%m-%d')
                           yr_val = int(dt_obj.year)
@@ -483,6 +472,7 @@ jobs:
           df.to_csv(csv,index=False,encoding='utf-8-sig'); df.to_parquet(parquet,index=False,engine='pyarrow',compression='snappy')
           print(f'✅ Đã ghi {len(history)} phiên / {len(rows)} dòng VN-Index từ {provider} vào đúng CSV + Parquet.')
           PYEOF
+
       # ==========================================
       # 3. Verify chất lượng dữ liệu
       # 🆕 FIX 8: vá hồ sơ rỗng TRƯỚC khi ghi Parquet
@@ -502,7 +492,6 @@ jobs:
               print('❌ Không tìm thấy file CSV')
               sys.exit(1)
 
-          # Giữ nguyên biểu diễn gốc của Giá trị để chuẩn hóa chuỗi cuối mà không tự thêm .0.
           df = pd.read_csv(csv_path, low_memory=False, dtype={'Giá trị': 'string'})
           with open('main.py', 'r', encoding='utf-8') as f:
               main_source = f.read()
@@ -518,7 +507,6 @@ jobs:
               print(f'❌ Thiếu cột bắt buộc: {missing}')
               sys.exit(1)
 
-          # Không để trống provenance: ghi rõ các dòng cũ chưa rõ nguồn, không gán nguồn giả.
           for column, default in (
               ('Nguồn dữ liệu', 'Không rõ nguồn · cần xác minh'),
               ('Trạng thái kiểm tra', 'Chưa đối chiếu độc lập; nguồn gốc chưa xác minh'),
@@ -535,7 +523,6 @@ jobs:
           blank_status_count = int(df['Trạng thái kiểm tra'].fillna('').astype(str).str.strip().eq('').sum())
           print(f'🔎 Provenance: {len(df)-unknown_source_count:,} dòng có tên nguồn; {unknown_source_count:,} dòng chưa rõ nguồn; trạng thái trống={blank_status_count}.')
 
-          # Chuẩn hóa toàn bộ nhãn sau khi đã gộp nguồn chính và bước bù quý Yahoo.
           raw_labels = df['Chỉ tiêu tiếng Việt'].fillna('').astype(str)
           report_types = df['Loại báo cáo'].fillna('').astype(str)
           normalized_labels = [
@@ -555,15 +542,9 @@ jobs:
           dedup_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
           dedup_keys = [column for column in dedup_keys if column in df.columns]
           before_dedup = len(df)
-          # Dòng main.py đã qua chọn nguồn ưu tiên; dữ liệu bù quý chỉ lấp dòng thiếu.
           df = df.drop_duplicates(subset=dedup_keys, keep='first')
           print(f'🌐 Cổng từ điển: chuẩn hóa {translated_count:,} nhãn; loại {rejected_count:,} nhãn rỗng/không dịch; gộp trùng {before_dedup-len(df):,} dòng.')
 
-          # ==========================================================
-          # 🆕 FIX 8 (TẦNG 2): PARQUET KHÔNG BAO GIỜ CHỨA HỒ SƠ RỖNG.
-          # Đây chính là nguồn mà bước Sync Supabase dùng để khôi phục
-          # Tên doanh nghiệp / Tên ngành khi CSV bị rút gọn dưới 94 MiB.
-          # ==========================================================
           def _blank_mask(series):
               return series.isna() | series.fillna('').astype(str).str.strip().str.lower().isin(['', 'nan', 'none', 'null'])
 
@@ -616,7 +597,6 @@ jobs:
               sys.exit(1)
           if zero_count:
               print(f'ℹ️ Giữ {zero_count:,} giá trị 0 hợp lệ; không xem số 0 là dữ liệu lỗi.')
-          # Biểu đồ nến chỉ được cập nhật bằng OHLC thật của VN-Index.
           ticker_col = df['Mã chứng khoán'].astype(str).str.strip().str.upper()
           index_df = df[ticker_col.isin(['VN-INDEX', 'VNINDEX'])].copy()
           index_df['metric'] = index_df['Chỉ tiêu tiếng Việt'].astype(str).str.strip().str.lower()
@@ -641,7 +621,6 @@ jobs:
               sys.exit(1)
           print(f'✅ Đạt ngưỡng dữ liệu: {total:,} dòng, {len(covered_tickers)}/{len(expected_tickers)} mã (tối thiểu 95%).')
 
-          # Lưu Parquet đầy đủ provenance trước; ép kiểu đồng nhất để tránh lỗi Arrow mixed types.
           df['Giá trị'] = val_num.astype('float64')
           year_num = pd.to_numeric(df['Năm'], errors='coerce')
           date_year = pd.to_datetime(df['Ngày kỳ'], errors='coerce').dt.year
@@ -657,7 +636,6 @@ jobs:
                   df[col] = df[col].fillna('').astype(str)
           df.to_parquet(pq_path, index=False, engine='pyarrow', compression='snappy')
 
-          # Chuẩn hóa chuỗi số chính xác cho CSV: bỏ .0 giả ở số nguyên, giữ phần thập phân có thật.
           from decimal import Decimal, InvalidOperation
           def format_exact_number(raw):
               try:
@@ -671,8 +649,6 @@ jobs:
                   text = text.rstrip('0').rstrip('.')
               return text
 
-          # Giữ CSV dễ đọc khi vừa giới hạn; Parquet luôn chứa schema/provenance đầy đủ.
-          # GitHub giới hạn file 100 MB theo hệ thập phân; đặt trần 94 MiB để có khoảng an toàn.
           csv_limit_bytes = 94 * 1024 * 1024
           compact_csv = df.drop(columns=['Nguồn đối chiếu', 'Thời điểm cào UTC'], errors='ignore').copy()
           compact_csv['Giá trị'] = [format_exact_number(v) for v in raw_value_text]
@@ -680,8 +656,6 @@ jobs:
           csv_bytes = os.path.getsize(csv_path)
           print(f'📄 CSV ban đầu: {csv_bytes / 1024 / 1024:.1f} MiB ({csv_bytes / 1_000_000:.1f} MB)')
           if csv_bytes > csv_limit_bytes:
-              # Fallback CSV gọn: vẫn giữ ticker, kỳ, chỉ tiêu, giá trị và nhãn nguồn/trạng thái.
-              # Tên doanh nghiệp/ngành có thể tra từ ticker; Parquet vẫn giữ đủ mọi cột gốc.
               print('📦 CSV vượt trần an toàn; tạo bản gọn, giữ nguồn và trạng thái kiểm tra.')
               compact_csv = compact_csv.drop(
                   columns=['Số nguồn đối chiếu', 'Tên doanh nghiệp', 'Tên ngành'], errors='ignore'
@@ -737,7 +711,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # Chỉ undo commit auto cũ NẾU nó tồn tại VÀ HEAD~1 hợp lệ (fetch-depth=0 nên luôn ok)
           if git log -1 --pretty=%s 2>/dev/null | grep -q "Auto-update FINEX Dataset"; then
             if git rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then
               git reset --soft HEAD~1 || true
@@ -805,14 +778,13 @@ jobs:
           PYEOF
 
       # ==========================================
-      # 6. Đồng bộ Supabase — ✅ batch 200 + retry + đổi client (hết ConnectionTerminated)
-      # 🆕 FIX 9 + FIX 10 + FIX 11: khôi phục hồ sơ 3 tầng, KHÔNG thể fail vì ô trống
+      # 6. Đồng bộ Supabase — ✅ batch 200 + retry + đổi client + FIX LỖI 21000
+      # 🆕 FIX 9 + FIX 10 + FIX 11 + FIX 21000: Khôi phục hồ sơ 3 tầng, dedupe cứng khóa conflict
       # ==========================================
       - name: Sync to Supabase
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          # Set true only after applying outputs/supabase_finex_provenance_migration.sql.
           SUPABASE_STORE_PROVENANCE: "false"
         run: |
           set -e
@@ -821,7 +793,7 @@ jobs:
           import pandas as pd
           from datetime import datetime
 
-          print('--- SUPABASE SYNC (batch 200 + retry + đổi client) ---')
+          print('--- SUPABASE SYNC (batch 200 + retry + đổi client + dedupe conflict) ---')
           from supabase import create_client
           try:
               from supabase import ClientOptions
@@ -830,7 +802,6 @@ jobs:
           except Exception:
               sb = create_client(os.environ['SUPABASE_URL'], os.environ['SUPABASE_KEY'])
 
-          # 🆕 FIX 9: chuẩn hóa tên cột (NFC + gộp khoảng trắng) để không lệch encoding.
           def norm_col(name):
               text = unicodedata.normalize('NFC', str(name))
               return re.sub(r'\s+', ' ', text).strip()
@@ -841,16 +812,14 @@ jobs:
           df = pd.read_csv('data/vietnam_stock_database_tong_hop.csv', low_memory=False)
           df.columns = [norm_col(c) for c in df.columns]
 
-          # CSV có thể được rút gọn để nằm dưới giới hạn GitHub. Hồ sơ doanh nghiệp
-          # đầy đủ luôn còn trong Parquet; khôi phục tên/ngành trước khi gửi Supabase.
           profile_fields = {'Tên doanh nghiệp': 'company_name', 'Tên ngành': 'sector'}
           TICKER = 'Mã chứng khoán'
           if TICKER not in df.columns:
               raise RuntimeError('CSV thiếu cột Mã chứng khoán nên không thể đồng bộ Supabase.')
+          
           df[TICKER] = df[TICKER].fillna('').astype(str).str.strip().str.upper()
           tickers_for_profile = df[TICKER]
 
-          # 🆕 FIX 10: từ điển hồ sơ lấy từ main.py — tầng fallback cuối cùng, không bao giờ rỗng.
           _PROFILE_CACHE = {}
           _PROFILE_LOADED = False
 
@@ -889,21 +858,16 @@ jobs:
                       return str(value).strip()
               return f'Công ty Cổ phần {t}' if field == 'Tên doanh nghiệp' else 'Khác'
 
-          # 🆕 FIX 9: dựng map hồ sơ từ Parquet, CHỌN GIÁ TRỊ KHÁC RỖNG ĐẦU TIÊN.
-          # Bản cũ dùng drop_duplicates(keep='last') nên lấy trúng dòng quý rỗng ở cuối file.
           def profile_maps_from_parquet():
               parquet_path = 'data/vietnam_stock_database.parquet'
               if not os.path.exists(parquet_path):
-                  print('  ⚠️ Không tìm thấy Parquet đầy đủ; chuyển thẳng sang từ điển main.py.')
                   return {}
               try:
                   raw = pd.read_parquet(parquet_path)
-              except Exception as exc:
-                  print(f'  ⚠️ Không đọc được Parquet ({type(exc).__name__}); dùng từ điển main.py.')
+              except Exception:
                   return {}
               raw.columns = [norm_col(c) for c in raw.columns]
               if TICKER not in raw.columns:
-                  print('  ⚠️ Parquet thiếu cột Mã chứng khoán; dùng từ điển main.py.')
                   return {}
               keep_cols = [TICKER] + [c for c in profile_fields if c in raw.columns]
               raw = raw[keep_cols].copy()
@@ -924,6 +888,7 @@ jobs:
 
           missing_profile_fields = [c for c in profile_fields if c not in df.columns]
           blank_profile_fields = [c for c in profile_fields if c in df.columns and blank_mask(df[c]).any()]
+          
           if missing_profile_fields or blank_profile_fields:
               print(f'🧩 Hồ sơ cần khôi phục — thiếu cột: {missing_profile_fields} | có ô trống: {blank_profile_fields}')
               parquet_maps = profile_maps_from_parquet()
@@ -933,32 +898,18 @@ jobs:
                       df[field] = pd.Series([''] * len(df), index=df.index, dtype='object')
                   blank_before = blank_mask(df[field])
                   n_blank_before = int(blank_before.sum())
-                  # Tầng 1: nối từ Parquet (đã lọc bỏ giá trị rỗng).
                   if field in parquet_maps:
                       mapped = tickers_for_profile.map(parquet_maps[field])
                       df.loc[blank_before, field] = mapped.loc[blank_before]
-                  # Tầng 2: fallback từ điển main.py cho phần còn lại.
                   still_blank = blank_mask(df[field])
                   n_fallback = int(still_blank.sum())
                   if n_fallback:
-                      df.loc[still_blank, field] = tickers_for_profile.loc[still_blank].map(
-                          lambda t: profile_fallback(t, field)
-                      )
-                  # Tầng 3: chốt chặn tuyệt đối — không để NaN/None lọt vào payload.
+                      df.loc[still_blank, field] = tickers_for_profile.loc[still_blank].map(lambda t: profile_fallback(t, field))
                   final_blank = blank_mask(df[field])
                   if final_blank.any():
                       df.loc[final_blank, field] = 'Không xác định'
-                  report[field] = {
-                      'trống ban đầu': n_blank_before,
-                      'vá từ từ điển': n_fallback,
-                      'còn trống': int(blank_mask(df[field]).sum()),
-                  }
+                  report[field] = {'trống ban đầu': n_blank_before, 'vá từ từ điển': n_fallback, 'còn trống': int(blank_mask(df[field]).sum())}
               print(f'✅ Khôi phục hồ sơ doanh nghiệp/ngành: {report}')
-              # 🆕 FIX 10: chỉ cảnh báo, KHÔNG ném RuntimeError giết job vì một ô hồ sơ.
-              if any(item['còn trống'] for item in report.values()):
-                  print('⚠️ Vẫn còn ô hồ sơ trống sau mọi tầng vá (đã gán nhãn trung tính).')
-          else:
-              print('🧩 CSV đã có đầy đủ tên doanh nghiệp/ngành; không cần khôi phục từ Parquet.')
 
           col_map = {
               'Mã chứng khoán': 'ticker', 'Tên doanh nghiệp': 'company_name', 'Tên ngành': 'sector',
@@ -968,6 +919,7 @@ jobs:
           missing_columns = [column for column in col_map if column not in df.columns]
           if missing_columns:
               raise RuntimeError(f'CSV thiếu cột cần cho Supabase: {missing_columns}')
+              
           provenance_map = {
               'Nguồn dữ liệu': 'source_name', 'Nguồn đối chiếu': 'source_crosscheck',
               'Thời điểm cào UTC': 'retrieved_at_utc', 'Trạng thái kiểm tra': 'quality_status',
@@ -976,10 +928,8 @@ jobs:
           store_provenance = os.environ.get('SUPABASE_STORE_PROVENANCE', 'false').strip().lower() in ('1','true','yes','y')
           selected_columns = list(col_map)
           if store_provenance:
-              missing_provenance = [column for column in provenance_map if column not in df.columns]
-              if missing_provenance:
-                  raise RuntimeError(f'Bật lưu provenance nhưng CSV thiếu cột: {missing_provenance}')
               selected_columns += list(provenance_map)
+              
           df = df[selected_columns].rename(columns={**col_map, **provenance_map})
           df = df.dropna(subset=['ticker', 'value'])
           df['ticker'] = df['ticker'].astype(str).str.strip().str.upper()
@@ -987,13 +937,35 @@ jobs:
           df['value'] = pd.to_numeric(df['value'], errors='coerce')
           df = df.dropna(subset=['value'])
           df['year'] = pd.to_numeric(df.get('year'), errors='coerce').fillna(datetime.now().year).astype(int)
+          
           for col in ['company_name', 'sector', 'report_type', 'period_type', 'report_date', 'item_vn']:
               if col in df.columns:
                   df[col] = df[col].astype(str).replace(['nan', 'NaN', 'None', ''], None)
 
-          # 🆕 FIX 11: loại NaN/inf trong mọi cột (kể cả provenance) để payload luôn là JSON hợp lệ.
+          # ========================================================================
+          # 🆕 FIX LỖI 21000: DEDUPLICATE CỨNG TRÊN ĐÚNG KHÓA ON CONFLICT
+          # Đảm bảo không có 2 dòng nào trong cùng 1 batch có khóa trùng nhau.
+          # ========================================================================
+          conflict_cols = ['ticker', 'report_type', 'period_type', 'report_date', 'item_vn']
+          
+          # Chuẩn hóa report_date về dạng chuỗi YYYY-MM-DD để tránh lỗi so sánh '2023-1-1' vs '2023-01-01'
+          if 'report_date' in df.columns:
+              df['report_date'] = pd.to_datetime(df['report_date'], errors='coerce').dt.strftime('%Y-%m-%d')
+              
+          before_dedup = len(df)
+          # keep='last' để đảm bảo nếu có trùng, dòng được xử lý sau cùng (thường là dữ liệu mới nhất/ghi đè) sẽ được giữ lại
+          df = df.drop_duplicates(subset=conflict_cols, keep='last').reset_index(drop=True)
+          after_dedup = len(df)
+          
+          if before_dedup > after_dedup:
+              print(f'  🧹 [FIX 21000] Đã loại bỏ {before_dedup - after_dedup:,} dòng trùng lặp khóa chính (ON CONFLICT) để đảm bảo batch không bị PostgreSQL từ chối.')
+          else:
+              print('  ✅ Không phát hiện trùng lặp khóa chính trong dataset.')
+
+          # 🆕 FIX 11: loại NaN/inf trong mọi cột để payload luôn là JSON hợp lệ.
           if store_provenance and 'source_count' in df.columns:
               df['source_count'] = pd.to_numeric(df['source_count'], errors='coerce').fillna(0).astype('int64')
+              
           records = []
           for row in df.to_dict('records'):
               clean_row = {}
@@ -1015,11 +987,9 @@ jobs:
           total = len(records)
           print(f'📦 Chuẩn bị upsert {total:,} bản ghi...')
 
-          NET_KEYS = ('connectionterminated', 'connection', 'timeout', 'timed out', 'goaway',
-                      'go away', 'server disconnected', 'protocolerror', 'eof', 'closed')
+          NET_KEYS = ('connectionterminated', 'connection', 'timeout', 'timed out', 'goaway', 'go away', 'server disconnected', 'protocolerror', 'eof', 'closed')
           def is_net(e):
-              if type(e).__name__ in ('ConnectionTerminated','ConnectionError','ConnectError','ReadTimeout',
-                                      'ConnectTimeout','PoolTimeout','RemoteProtocolError','ProtocolError'):
+              if type(e).__name__ in ('ConnectionTerminated','ConnectionError','ConnectError','ReadTimeout','ConnectTimeout','PoolTimeout','RemoteProtocolError','ProtocolError'):
                   return True
               s = str(e).lower()
               return any(k in s for k in NET_KEYS)
@@ -1037,6 +1007,7 @@ jobs:
           BATCH, MAX_ATTEMPT = 200, 3
           failed = 0
           ok_batches = 0
+          
           for i in range(0, total, BATCH):
               batch = records[i:i+BATCH]
               attempt = 0
@@ -1050,7 +1021,7 @@ jobs:
                           print(f'  ✅ {min(i+BATCH, total):,}/{total:,}')
                       if ok_batches % 40 == 0:
                           new_client()
-                      time.sleep(0.25)
+                      time.sleep(0.15) # Giảm nhẹ delay để tăng tốc độ, vẫn an toàn với HTTP/2
                       break
                   except Exception as e:
                       attempt += 1
@@ -1083,6 +1054,6 @@ jobs:
         if: always()
         run: |
           echo "=============================================="
-          echo "  FINEX Pipeline v25.1 (120 mã HOSE, độ phủ 95%, profile-failsafe)"
+          echo "  FINEX Pipeline v25.1.1 (120 mã HOSE, độ phủ 95%, profile-failsafe, no 21000 error)"
           echo "=============================================="
           ls -lh data/*.parquet data/*.csv 2>/dev/null || echo "⚠️ Không có file data"
