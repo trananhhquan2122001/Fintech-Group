@@ -1,8 +1,10 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v25.0 (PROVENANCE + ZERO-PRESERVING + EPS OUTLIER GATE)
+FINEX VN STOCK DATABASE CRAWLER - v25.1 (PROVENANCE + ZERO-PRESERVING + EPS CONSISTENCY GATE)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
-  ✅ v25.0: Giữ số 0 hợp lệ, không để chỉ số dẫn xuất ghi đè số nguồn; gắn cờ EPS ngoại lệ;
+  ✅ v25.1: Giữ số 0 hợp lệ; gắn cờ EPS lệch trên 10 lần so với LNST/số cổ phiếu cùng kỳ;
+     không ghi đè giá trị nguồn; chỉ phát cảnh báo để rà kỳ/đơn vị/phạm vi hợp nhất.
+  ✅ v25.0: Không để chỉ số dẫn xuất ghi đè số nguồn; gắn cờ EPS ngoại lệ;
      bổ sung đối chiếu BCTC hợp nhất kiểm toán HAG 2016.
   ✅ v24.9: Chuẩn hóa kỳ quý trước đối chiếu/khử trùng; lưu nguyên provenance khi nạp mirror;
      gắn nguồn/trạng thái tường minh; tách nhãn Cash, Cash Financial và Cash Equivalents.
@@ -244,6 +246,67 @@ def _append_note(old: object, note: str) -> str:
     if note in current:
         return current
     return f"{current}; {note}" if current else note
+
+
+def flag_eps_unit_mismatches(df: pd.DataFrame) -> pd.DataFrame:
+    """Flag extreme same-period EPS mismatches without changing source numbers."""
+    if df is None or df.empty:
+        return df
+    required = {"Mã chứng khoán", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt", "Giá trị"}
+    if not required.issubset(df.columns):
+        return df
+    out = df.copy()
+    if "Trạng thái kiểm tra" not in out.columns:
+        out["Trạng thái kiểm tra"] = ""
+    labels = out["Chỉ tiêu tiếng Việt"].fillna("").astype(str).str.strip().str.lower()
+    eps_labels = {"lãi cơ bản trên cổ phiếu", "lãi suy giảm trên cổ phiếu"}
+    profit_labels = {
+        "lợi nhuận sau thuế", "lợi nhuận sau thuế tndn",
+        "lợi nhuận sau thuế của cổ đông công ty mẹ",
+        "lợi nhuận sau thuế thuộc về cổ đông công ty mẹ",
+        "lnst của công ty mẹ", "lợi nhuận ròng",
+    }
+    shares_labels = {
+        "tổng số lượng cổ phiếu lưu hành", "số lượng cổ phiếu phổ thông",
+        "cổ phiếu đã phát hành", "số lượng cổ phiếu lưu hành",
+    }
+    period_keys = ["Mã chứng khoán", "Loại kỳ", "Ngày kỳ"]
+    out["_eps_check_label"] = labels
+    out["_eps_check_value"] = pd.to_numeric(out["Giá trị"], errors="coerce")
+    flagged = 0
+    for _, group in out.groupby(period_keys, dropna=False, sort=False):
+        group_labels = group["_eps_check_label"]
+        eps_rows = group[group_labels.isin(eps_labels)]
+        profit_rows = group[group_labels.isin(profit_labels)]
+        shares_rows = group[group_labels.isin(shares_labels)]
+        if eps_rows.empty or profit_rows.empty or shares_rows.empty:
+            continue
+        profit_values = pd.to_numeric(profit_rows["_eps_check_value"], errors="coerce").dropna()
+        shares_values = pd.to_numeric(shares_rows["_eps_check_value"], errors="coerce").dropna()
+        if profit_values.empty or shares_values.empty:
+            continue
+        profit, shares = float(profit_values.iloc[0]), float(shares_values.iloc[0])
+        if shares <= 0 or profit == 0:
+            continue
+        implied_eps = profit / shares
+        if not math.isfinite(implied_eps) or implied_eps == 0:
+            continue
+        for idx, row in eps_rows.iterrows():
+            reported_eps = pd.to_numeric(pd.Series([row.get("_eps_check_value")]), errors="coerce").iloc[0]
+            if pd.isna(reported_eps) or reported_eps == 0:
+                continue
+            mismatch = abs(float(reported_eps) / implied_eps)
+            if mismatch > 10 or mismatch < 0.1:
+                note = (
+                    "EPS lệch trên 10 lần so với LNST/số cổ phiếu cùng kỳ; "
+                    "cần kiểm tra kỳ báo cáo, phạm vi hợp nhất và đơn vị gốc"
+                )
+                out.at[idx, "Trạng thái kiểm tra"] = _append_note(row.get("Trạng thái kiểm tra"), note)
+                flagged += 1
+    out.drop(columns=["_eps_check_label", "_eps_check_value"], inplace=True, errors="ignore")
+    if flagged:
+        print(f"  ⚠️ EPS cần rà soát so với LNST/cổ phiếu cùng kỳ: {flagged:,} dòng (giữ nguyên số nguồn).")
+    return out
 
 
 def reconcile_with_official_filings(df: pd.DataFrame, manifest_path: str | None = None) -> pd.DataFrame:
@@ -3184,7 +3247,7 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.0 (HOSE 120 + PROVENANCE + ZERO-PRESERVING)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.1 (HOSE 120 + EPS CONSISTENCY GATE)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
@@ -3371,6 +3434,8 @@ def main():
         # Đối chiếu BCTC với PDF gốc online theo ticker/kỳ/loại báo cáo trong manifest.
         # Không tìm thấy URL hoặc không đọc được tài liệu sẽ được ghi là chưa xác minh.
         df_clean = reconcile_with_official_filings(df_clean)
+        # Chỉ gắn cờ EPS lệch mạnh so với LNST/số cổ phiếu cùng kỳ; không ghi đè số nguồn.
+        df_clean = flag_eps_unit_mismatches(df_clean)
         unique_key = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
         duplicate_rows = int(df_clean.duplicated(subset=unique_key, keep=False).sum())
         if duplicate_rows:
