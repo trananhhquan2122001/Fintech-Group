@@ -10,7 +10,7 @@
 # ✅ Giữ nguyên: bỏ VNDirect BCTC, quét Quý đa luồng, clean/verify, HF + Supabase
 # ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
 # ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
-# ✅ Đọc danh mục từ raw_tickers (bản cũ) hoặc HOSE_TICKERS_120 (crawler v24.4/v24.5).
+# ✅ Universe duy nhất: đúng HOSE_TICKERS_120 trong main.py; không có danh mục thay thế.
 # ✅ Parquet giữ đầy đủ provenance; CSV luôn giữ nguồn/trạng thái và tự gọn tên/ngành/count khi gần giới hạn GitHub.
 # ✅ Supabase mặc định nhận 9 cột schema chuẩn; có thể bật lưu provenance sau khi áp dụng SQL migration.
 # ✅ CSV giữ số nguyên VND không có đuôi .0; số có phần lẻ giữ dấu chấm và phần lẻ thật. Parquet vẫn là số để tính toán.
@@ -168,13 +168,13 @@ jobs:
           import re
           with open('main.py', 'r', encoding='utf-8') as f:
               main_source = f.read()
-          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
+          ticker_match = re.search(r'(?ms)^\s*HOSE_TICKERS_120\s*=\s*\((.*?)^\s*\)', main_source)
           if not ticker_match:
-              raise RuntimeError('Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
-          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
-          ticker_set = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
-          if not ticker_set:
-              raise RuntimeError('Danh sách raw_tickers trong main.py rỗng')
+              raise RuntimeError('Không đọc được HOSE_TICKERS_120 từ main.py')
+          ticker_list = re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_match.group(1))
+          ticker_set = set(ticker_list)
+          if len(ticker_list) != 120 or len(ticker_set) != 120:
+              raise RuntimeError(f'HOSE_TICKERS_120 phải có đúng 120 mã duy nhất; nhận {len(ticker_list)}/{len(ticker_set)}')
           tickers = sorted(ticker_set)
           print(f'🎯 Quét Quý đa luồng cho {len(tickers)} mã trong danh sách chính...')
 
@@ -495,12 +495,14 @@ jobs:
           df = pd.read_csv(csv_path, low_memory=False, dtype={'Giá trị': 'string'})
           with open('main.py', 'r', encoding='utf-8') as f:
               main_source = f.read()
-          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
+          ticker_match = re.search(r'(?ms)^\s*HOSE_TICKERS_120\s*=\s*\((.*?)^\s*\)', main_source)
           if not ticker_match:
-              print('❌ Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
+              print('❌ Không đọc được HOSE_TICKERS_120 từ main.py')
               sys.exit(1)
-          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
-          expected_tickers = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
+          ticker_list = re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_match.group(1))
+          expected_tickers = set(ticker_list)
+          if len(ticker_list) != 120 or len(expected_tickers) != 120:
+              raise RuntimeError(f'HOSE_TICKERS_120 phải có đúng 120 mã duy nhất; nhận {len(ticker_list)}/{len(expected_tickers)}')
           required = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Chỉ tiêu tiếng Việt', 'Giá trị']
           missing = [c for c in required if c not in df.columns]
           if missing:
@@ -675,6 +677,23 @@ jobs:
           print('✅ DỮ LIỆU SẠCH & ĐẠT CHUẨN CHẤT LƯỢNG')
           PYEOF
 
+      - name: Run FINEX industry, accounting quality and Penman sidecars
+        run: |
+          set -e
+          python finex_penman_engine.py
+          test -s quality_artifacts/data_quality_dashboard.csv
+          test -s quality_artifacts/industry_classification.csv
+          test -s quality_artifacts/valuation_readiness.csv
+
+      - name: Retain source filing PDFs as workflow artifacts
+        if: success() && hashFiles('data/raw/**/*.pdf') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: finex-official-filings-${{ github.run_id }}
+          path: data/raw/
+          if-no-files-found: ignore
+          retention-days: 90
+
       # ==========================================
       # 4. Commit & Push — ✅ FIX exit 128: guard HEAD~1 + git thuần, chỉ 2 file
       # ==========================================
@@ -684,7 +703,6 @@ jobs:
           python << 'PYEOF'
           from pathlib import Path
 
-          data_dir = Path('data')
           keep = {
               'data/vietnam_stock_database_tong_hop.csv',
               'data/vietnam_stock_database.parquet',
@@ -692,34 +710,12 @@ jobs:
           for name in sorted(keep):
               if not Path(name).is_file():
                   raise FileNotFoundError(f'Thiếu file dữ liệu bắt buộc: {name}')
-
-          removed = 0
-          for path in data_dir.rglob('*'):
-              if path.is_file() and path.as_posix() not in keep:
-                  path.unlink()
-                  removed += 1
-          for path in sorted((p for p in data_dir.rglob('*') if p.is_dir()),
-                             key=lambda p: len(p.parts), reverse=True):
-              if not any(path.iterdir()):
-                  path.rmdir()
-
-          remaining = {p.as_posix() for p in data_dir.rglob('*') if p.is_file()}
-          if remaining != keep:
-              raise RuntimeError(f'Data folder không đúng 2 file chính: {sorted(remaining)}')
-          print(f'🧹 Đã xóa {removed} file phụ; data/ chỉ còn CSV + Parquet chính.')
+          print('✅ Hai file CSV/Parquet chính có mặt; các tệp raw không bị xóa.')
           PYEOF
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if git log -1 --pretty=%s 2>/dev/null | grep -q "Auto-update FINEX Dataset"; then
-            if git rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then
-              git reset --soft HEAD~1 || true
-              git reset HEAD >/dev/null 2>&1 || true
-              echo "♻️ Đã undo commit auto cũ để gộp dữ liệu mới."
-            fi
-          fi
-
-          git add -A -- data/
+          git add -- data/vietnam_stock_database_tong_hop.csv data/vietnam_stock_database.parquet
           python << 'PYEOF'
           import subprocess
 
@@ -728,12 +724,15 @@ jobs:
               'data/vietnam_stock_database.parquet',
           }
           staged = set(subprocess.check_output(
-              ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '--', 'data/'],
+              ['git', 'diff', '--cached', '--name-only'],
               text=True,
           ).splitlines())
-          if staged != expected:
-              raise RuntimeError(f'Git index trong data/ không đúng 2 file chính: {sorted(staged)}')
-          print('✅ Git index data/ đã xác nhận đúng 2 file chính.')
+          unexpected = staged - expected
+          if unexpected:
+              raise RuntimeError(f'Workflow chỉ được commit 2 file dataset chính; phát hiện staged files khác: {sorted(unexpected)}')
+          if not staged:
+              print('✅ Không có thay đổi cần commit.')
+          print('✅ Chỉ stage hai file dataset chính; không xóa hoặc commit tệp raw/sidecar.')
           PYEOF
           if git diff --cached --quiet; then
             echo "✅ Không có thay đổi dữ liệu — bỏ qua commit."
@@ -742,7 +741,7 @@ jobs:
           git commit -m "Auto-update FINEX Dataset $(date -u +'%Y-%m-%d %H:%M UTC') [skip ci]" --no-verify
           git pull --rebase origin "${GITHUB_REF_NAME}" || true
           git push origin HEAD:"${GITHUB_REF_NAME}"
-          echo "✅ Đã push đúng 2 file data chính; các file phụ trong data/ đã được xóa khỏi repository."
+          echo "✅ Đã push hai file dataset chính; các tệp raw và sidecar được giữ ngoài commit GitHub."
 
       # ==========================================
       # 5. Upload HuggingFace (retry 3 lần)
@@ -750,11 +749,13 @@ jobs:
       - name: Push to HuggingFace
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          FINEX_RAW_ARCHIVE_REPO_ID: ${{ secrets.FINEX_RAW_ARCHIVE_REPO_ID }}
         run: |
           set -e
           python << 'PYEOF'
           from huggingface_hub import HfApi
           from tenacity import retry, stop_after_attempt, wait_exponential
+          from pathlib import Path
           import os
 
           file_path = 'data/vietnam_stock_database.parquet'
@@ -764,17 +765,41 @@ jobs:
           api = HfApi(token=os.environ['HF_TOKEN'])
 
           @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30))
-          def upload():
-              print('⬆️ Uploading to HuggingFace Space...')
+          def upload_one(local_path, repo_id, repo_type, remote_path):
+              print(f'⬆️ HuggingFace upload: {remote_path}')
               api.upload_file(
-                  path_or_fileobj=file_path,
-                  path_in_repo='du_lieu/dulieu_hang_ngay.parquet',
-                  repo_id='trananhquan2001/trananhquan-terminal',
-                  repo_type='space',
+                  path_or_fileobj=str(local_path), path_in_repo=remote_path,
+                  repo_id=repo_id, repo_type=repo_type,
               )
 
-          upload()
-          print('✅ HuggingFace upload thành công')
+          space = 'trananhquan2001/trananhquan-terminal'
+          upload_one(file_path, space, 'space', 'du_lieu/dulieu_hang_ngay.parquet')
+          quality_dir = Path('quality_artifacts')
+          quality_files = sorted(p for p in quality_dir.glob('*') if p.is_file())
+          if not quality_files:
+              raise RuntimeError('Thiếu quality_artifacts; không công bố dataset nếu engine phân tích chưa chạy.')
+          for local in quality_files:
+              upload_one(local, space, 'space', f'du_lieu/finex_quality/{local.name}')
+
+          raw_dir = Path('data/raw')
+          raw_repo = os.environ.get('FINEX_RAW_ARCHIVE_REPO_ID', '').strip()
+          raw_files = list(raw_dir.rglob('*')) if raw_dir.exists() else []
+          raw_files = [p for p in raw_files if p.is_file()]
+          if raw_repo and raw_files:
+              info = api.repo_info(repo_id=raw_repo, repo_type='dataset')
+              if not getattr(info, 'private', False):
+                  raise RuntimeError('Kho lưu BCTC gốc phải là Hugging Face Dataset private; từ chối tải tài liệu lên kho public.')
+              @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30))
+              def upload_raw_folder():
+                  api.upload_folder(repo_id=raw_repo, repo_type='dataset', folder_path=str(raw_dir),
+                                    path_in_repo='raw', allow_patterns=['*.pdf', '*.json'])
+              upload_raw_folder()
+              print(f'✅ Đã lưu {len(raw_files)} tệp BCTC vào Dataset private.')
+          elif raw_files:
+              print('⚠️ Chưa cấu hình FINEX_RAW_ARCHIVE_REPO_ID; PDF gốc chỉ còn trong GitHub Artifact 90 ngày.')
+          else:
+              print('ℹ️ Lượt này không có PDF chính thức trong manifest để lưu.')
+          print(f'✅ Dataset chính và {len(quality_files)} quality sidecars đã tải lên Hugging Face Space.')
           PYEOF
 
       # ==========================================
