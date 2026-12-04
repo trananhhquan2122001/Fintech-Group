@@ -3216,8 +3216,18 @@ def compute_derived_valuation_metrics(df):
             x = x.sort_values('Ngày kỳ', kind='stable')
             return x.groupby('Mã chứng khoán')['Giá trị số'].last()
 
-        prices = latest('Giá cổ phiếu hiện tại')
-        live_shares = latest('Tổng số lượng cổ phiếu lưu hành')
+        # Historical valuation multiples require a quote from the same ticker
+        # and exact period date. Never carry today's quote back across old years.
+        quote_rows = d[d['Chỉ tiêu tiếng Việt'].eq('Giá cổ phiếu hiện tại')].copy()
+        quote_rows['_quote_date'] = quote_rows['Ngày kỳ'].astype(str).str.strip()
+        quote_prices_series = quote_rows.groupby(
+            ['Mã chứng khoán', '_quote_date'], sort=False
+        )['Giá trị số'].last()
+        quote_prices = {
+            (str(symbol).strip().upper(), str(period_date)): float(value)
+            for (symbol, period_date), value in quote_prices_series.items()
+            if np.isfinite(value) and float(value) > 0
+        }
         grp = d[d['Loại kỳ'].isin(['Năm', 'Quý'])]
         if grp.empty:
             return []
@@ -3240,9 +3250,16 @@ def compute_derived_valuation_metrics(df):
         period_shares = col('SLCP')
         idx = pivot.index
         symbols = idx.get_level_values('Mã chứng khoán')
+        # Shares are period-specific too. If the historical statement has no
+        # share count, leave per-share metrics blank rather than borrowing the
+        # current share count.
         shares = np.array([period_shares[i] if np.isfinite(period_shares[i]) and period_shares[i] > 0
-                           else live_shares.get(sym, np.nan) for i, sym in enumerate(symbols)], dtype=float)
-        price = np.array([prices.get(sym, np.nan) for sym in symbols], dtype=float)
+                           else np.nan for i in range(len(idx))], dtype=float)
+        period_dates = idx.get_level_values('Ngày kỳ')
+        price = np.array([
+            quote_prices.get((str(symbol).strip().upper(), str(period_date).strip()), np.nan)
+            for symbol, period_date in zip(symbols, period_dates)
+        ], dtype=float)
 
         # Core per-share values. Reject implausible EPS/BVPS rather than propagating
         # unit errors into a web valuation (e.g. market cap or millions treated as VND).
@@ -3481,7 +3498,31 @@ def main():
     df_master = pd.DataFrame(all_master_records)
     df_clean = apply_first_principles_cleaning(df_master) if not df_master.empty else pd.DataFrame(columns=OUTPUT_COLUMNS)
 
-    # 🆕 v22 BƯỚC 6.5: tính chỉ số định giá dẫn xuất bằng pandas/numpy (đè giá trị 0/sai cũ)
+    # BƯỚC 6.5: bỏ các chỉ số FINEX dẫn xuất cũ để không giữ kết quả lịch sử
+    # đã tính bằng giá/cổ phiếu hiện tại; sau đó chỉ tạo lại khi đủ đầu vào cùng kỳ.
+    if not df_clean.empty:
+        derived_metric_labels = {
+            'Lãi cơ bản trên cổ phiếu', 'Giá trị sổ sách mỗi cổ phiếu',
+            'Lợi nhuận trên vốn chủ sở hữu', 'Lợi nhuận trên tổng tài sản',
+            'Biên lợi nhuận ròng', 'Biên lợi nhuận gộp', 'Hệ số P/E cơ bản',
+            'Hệ số P/B', 'Vốn hóa thị trường',
+        }
+        derived_status = df_clean['Trạng thái kiểm tra'].fillna('').astype(str).str.contains(
+            'giá trị dẫn xuất', case=False, regex=False
+        )
+        derived_source = df_clean['Nguồn dữ liệu'].fillna('').astype(str).str.contains(
+            'FINEX derived formula', case=False, regex=False
+        )
+        stale_derived = (
+            (derived_status | derived_source)
+            & df_clean['Chỉ tiêu tiếng Việt'].isin(derived_metric_labels)
+            & df_clean['Loại kỳ'].isin({'Năm', 'Quý'})
+        )
+        if stale_derived.any():
+            print(f"  🧹 [Audit] Loại {int(stale_derived.sum()):,} chỉ số FINEX cũ để tính lại theo đúng kỳ.")
+            df_clean = df_clean.loc[~stale_derived].copy()
+
+    # BƯỚC 6.6: tính các chỉ số dẫn xuất; thiếu giá/SLCP đúng kỳ thì không tính P/E/P/B/vốn hóa.
     if not df_clean.empty:
         derived = compute_derived_valuation_metrics(df_clean)
         if derived:
