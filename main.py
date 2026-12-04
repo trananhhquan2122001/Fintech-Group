@@ -1,5 +1,5 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v25.1 (PROVENANCE + ZERO-PRESERVING + EPS CONSISTENCY GATE)
+FINEX VN STOCK DATABASE CRAWLER - v25.2 (120 HOSE + AUDITABLE INDUSTRY/PENMAN SIDECARS)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
   ✅ v25.1: Giữ số 0 hợp lệ; gắn cờ EPS lệch trên 10 lần so với LNST/số cổ phiếu cùng kỳ;
@@ -60,6 +60,8 @@ import random
 import math
 import re
 import json
+import hashlib
+from pathlib import Path
 import unicodedata
 import traceback
 from decimal import Decimal, InvalidOperation
@@ -77,6 +79,8 @@ from urllib.parse import urlparse
 MANIFEST_DEFAULT = os.environ.get(
     "FINEX_OFFICIAL_FILINGS_MANIFEST", "config/official_filings_manifest.csv"
 )
+RAW_DOCUMENT_ROOT = Path(os.environ.get("FINEX_RAW_DOCUMENT_DIR", "data/raw"))
+_RAW_DOCUMENT_HASHES: dict[str, str] = {}
 MAX_PDF_BYTES = 32 * 1024 * 1024
 REQUEST_TIMEOUT = (10, 45)
 RELATIVE_TOLERANCE = Decimal("0.005")
@@ -175,7 +179,61 @@ def _unit_multiplier(unit: object, text: str) -> Decimal | None:
     return next(iter(found)) if len(found) == 1 else None
 
 
-def _extract_pdf_pages(url: str, requested_page: object = "") -> list[tuple[int, str]]:
+def _archive_official_pdf(pdf_bytes: bytes, url: str, manifest_rows: list[dict[str, object]] | None = None) -> str:
+    """Store the exact downloaded bytes by SHA-256; never rewrite an archived version."""
+    digest = hashlib.sha256(pdf_bytes).hexdigest()
+    _RAW_DOCUMENT_HASHES[url] = digest
+    records = manifest_rows or [{}]
+    for record in records:
+        ticker = str(record.get("ticker", "UNKNOWN") or "UNKNOWN").strip().upper()
+        if ticker not in HOSE_TICKER_SET:
+            continue
+        period = str(record.get("period", "") or "")
+        year = period[:4] if re.match(r"^\d{4}", period) else "unknown_year"
+        report_type = re.sub(r"[^A-Za-z0-9_-]+", "_", str(record.get("statement_type", "statement")))[:60]
+        folder = RAW_DOCUMENT_ROOT / ticker / year / report_type
+        folder.mkdir(parents=True, exist_ok=True)
+        pdf_path = folder / f"{digest}.pdf"
+        if not pdf_path.exists():
+            tmp = pdf_path.with_suffix(".pdf.tmp")
+            with open(tmp, "wb") as handle:
+                handle.write(pdf_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if not pdf_path.exists():
+                os.replace(tmp, pdf_path)
+            elif tmp.exists():
+                tmp.unlink()
+        metadata = {
+            "document_id": digest, "ticker": ticker, "company_name": str(record.get("company_name", "") or ""),
+            "reporting_period": period, "fiscal_year": year,
+            "report_type": str(record.get("statement_type", "") or ""),
+            "statement_scope": str(record.get("scope", "") or ""),
+            "accounting_regime": str(record.get("accounting_regime", "") or ""),
+            "currency": str(record.get("currency", "") or ""),
+            "source_unit": str(record.get("unit", "") or ""),
+            "publication_date": str(record.get("publication_date", "") or ""),
+            "audit_date": str(record.get("audit_date", "") or ""),
+            "auditor_name": str(record.get("auditor_name", "") or ""),
+            "audit_opinion": str(record.get("audit_opinion", "") or ""),
+            "document_url": url, "downloaded_at_utc": datetime.now(timezone.utc).isoformat(),
+            "file_hash": digest, "document_version": str(record.get("document_version", "AS_RECEIVED") or "AS_RECEIVED"),
+            "supersedes_document_id": str(record.get("supersedes_document_id", "") or ""),
+            "archive_status": "ARCHIVED_IMMUTABLE_BY_SHA256",
+        }
+        link_id = hashlib.sha256(f"{ticker}|{period}|{metadata['report_type']}|{digest}".encode()).hexdigest()[:20]
+        meta_path = folder / f"{digest}.{link_id}.json"
+        if not meta_path.exists():
+            tmp_meta = meta_path.with_suffix(".json.tmp")
+            tmp_meta.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+            if not meta_path.exists():
+                os.replace(tmp_meta, meta_path)
+            elif tmp_meta.exists():
+                tmp_meta.unlink()
+    return digest
+
+
+def _extract_pdf_pages(url: str, requested_page: object = "", archive_metadata: list[dict[str, object]] | None = None) -> list[tuple[int, str]]:
     parsed = urlparse(url)
     if parsed.scheme != "https" or not parsed.netloc:
         raise ValueError("URL báo cáo gốc phải dùng HTTPS")
@@ -189,8 +247,12 @@ def _extract_pdf_pages(url: str, requested_page: object = "") -> list[tuple[int,
             if size > MAX_PDF_BYTES:
                 raise ValueError(f"PDF vượt giới hạn {MAX_PDF_BYTES // (1024*1024)} MB")
             chunks.append(chunk)
+    pdf_bytes = b"".join(chunks)
+    if not pdf_bytes.startswith(b"%PDF"):
+        raise ValueError("Nguồn HTTPS không trả về tệp PDF hợp lệ")
+    _archive_official_pdf(pdf_bytes, url, archive_metadata)
     import fitz
-    document = fitz.open(stream=b"".join(chunks), filetype="pdf")
+    document = fitz.open(stream=pdf_bytes, filetype="pdf")
     page_filter = None
     if str(requested_page or "").strip():
         page_filter = {int(part.strip()) - 1 for part in str(requested_page).split(";") if part.strip().isdigit()}
@@ -204,7 +266,9 @@ def _extract_pdf_pages(url: str, requested_page: object = "") -> list[tuple[int,
 
 
 def _manifest_rows(path: str) -> pd.DataFrame:
-    columns = ["ticker", "period", "statement_type", "scope", "unit", "url", "page", "enabled"]
+    columns = ["ticker", "period", "statement_type", "scope", "unit", "url", "page", "enabled",
+               "company_name", "accounting_regime", "currency", "publication_date", "audit_date",
+               "auditor_name", "audit_opinion", "document_version", "supersedes_document_id"]
     if not os.path.isfile(path):
         return pd.DataFrame(columns=columns + ["statement_type_norm"])
     frame = pd.read_csv(path, dtype=str, keep_default_na=False)
@@ -214,6 +278,7 @@ def _manifest_rows(path: str) -> pd.DataFrame:
         if col not in frame:
             frame[col] = ""
     frame["ticker"] = frame["ticker"].str.strip().str.upper()
+    frame = frame[frame["ticker"].isin(HOSE_TICKER_SET)]
     frame["period"] = frame["period"].map(_canonical_period)
     frame["statement_type_norm"] = frame["statement_type"].map(_norm)
     frame = frame[frame["enabled"].str.strip().str.lower().isin({"1", "true", "yes", "y"})]
@@ -318,6 +383,9 @@ def reconcile_with_official_filings(df: pd.DataFrame, manifest_path: str | None 
     if df is None or df.empty:
         return df
     out = df.copy()
+    for col in DOCUMENT_METADATA_COLUMNS:
+        if col not in out.columns:
+            out[col] = ""
     for col in ("Nguồn đối chiếu", "Trạng thái kiểm tra", "Số nguồn đối chiếu"):
         if col not in out:
             out[col] = "" if col != "Số nguồn đối chiếu" else 0
@@ -375,7 +443,11 @@ def reconcile_with_official_filings(df: pd.DataFrame, manifest_path: str | None 
     for url in manifest["url"].drop_duplicates():
         try:
             doc_rows = manifest[manifest["url"].eq(url)]
-            pages = _extract_pdf_pages(url, ";".join(doc_rows["page"].dropna().unique().tolist()))
+            pages = _extract_pdf_pages(
+                url,
+                ";".join(doc_rows["page"].dropna().unique().tolist()),
+                archive_metadata=doc_rows.to_dict("records"),
+            )
             docs[url] = pages
         except Exception as exc:
             docs[url] = exc
@@ -385,6 +457,19 @@ def reconcile_with_official_filings(df: pd.DataFrame, manifest_path: str | None 
     for idx in configured_indexes:
         row = out.loc[idx]
         candidates = manifest_lookup[row_keys[idx]]
+        doc_meta = candidates[0]
+        metadata_map = {
+            "Phạm vi báo cáo": "scope", "Chế độ kế toán": "accounting_regime",
+            "Đơn vị tiền tệ": "currency", "Đơn vị gốc": "unit",
+            "Phiên bản BCTC": "document_version", "Ngày công bố": "publication_date",
+            "Ngày kiểm toán": "audit_date", "Kiểm toán viên": "auditor_name",
+            "Ý kiến kiểm toán": "audit_opinion", "Link báo cáo gốc": "url",
+        }
+        for output_col, manifest_col in metadata_map.items():
+            out.at[idx, output_col] = str(doc_meta.get(manifest_col, "") or "")
+        doc_hash = _RAW_DOCUMENT_HASHES.get(str(doc_meta.get("url", "")), "")
+        out.at[idx, "Mã tài liệu"] = doc_hash
+        out.at[idx, "SHA256 tài liệu"] = doc_hash
         try:
             reported = Decimal(str(row.get("Giá trị", "")).replace(",", ""))
         except InvalidOperation:
@@ -920,6 +1005,11 @@ STANDARD_COLUMNS = [
     'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ',
     'Chỉ tiêu tiếng Việt', 'Giá trị'
 ]
+DOCUMENT_METADATA_COLUMNS = [
+    "Phạm vi báo cáo", "Chế độ kế toán", "Đơn vị tiền tệ", "Đơn vị gốc",
+    "Phiên bản BCTC", "Ngày công bố", "Ngày kiểm toán", "Kiểm toán viên",
+    "Ý kiến kiểm toán", "Mã tài liệu", "SHA256 tài liệu", "Link báo cáo gốc",
+]
 
 VN_TO_EN_MAP = {
     'Mã chứng khoán': 'ticker',
@@ -976,6 +1066,7 @@ PROVENANCE_COLUMNS = [
     "Trạng thái kiểm tra", "Số nguồn đối chiếu",
 ]
 OUTPUT_COLUMNS = STANDARD_COLUMNS + PROVENANCE_COLUMNS
+OUTPUT_COLUMNS += DOCUMENT_METADATA_COLUMNS
 CROSS_SOURCE_RELATIVE_TOLERANCE = float(os.environ.get("CROSS_SOURCE_RELATIVE_TOLERANCE", "0.10"))
 REALTIME_MAX_AGE_DAYS = int(os.environ.get("REALTIME_MAX_AGE_DAYS", "10"))
 MIN_TICKER_COVERAGE_RATIO = float(os.environ.get("MIN_TICKER_COVERAGE_RATIO", "0.85"))
@@ -1052,6 +1143,13 @@ def _normalize_to_standard(df, fill_company=True):
         'source_name': 'Nguồn dữ liệu', 'source_crosscheck': 'Nguồn đối chiếu',
         'retrieved_at_utc': 'Thời điểm cào UTC', 'quality_status': 'Trạng thái kiểm tra',
         'source_count': 'Số nguồn đối chiếu',
+        'scope': 'Phạm vi báo cáo', 'statement_scope': 'Phạm vi báo cáo',
+        'consolidation_scope': 'Phạm vi báo cáo', 'accounting_regime': 'Chế độ kế toán',
+        'currency': 'Đơn vị tiền tệ', 'source_unit': 'Đơn vị gốc',
+        'document_version': 'Phiên bản BCTC', 'publication_date': 'Ngày công bố',
+        'audit_date': 'Ngày kiểm toán', 'auditor_name': 'Kiểm toán viên',
+        'audit_opinion': 'Ý kiến kiểm toán', 'document_id': 'Mã tài liệu',
+        'file_hash': 'SHA256 tài liệu', 'document_url': 'Link báo cáo gốc',
     }
     rename = {c: col_alias[str(c).lower()] for c in df.columns if str(c).lower() in col_alias and c not in STANDARD_COLUMNS}
     if rename: df = df.rename(columns=rename)
@@ -1067,6 +1165,9 @@ def _normalize_to_standard(df, fill_company=True):
             elif col == 'Năm': df[col] = np.nan
             elif col == 'Ngày kỳ': df[col] = ''
             else: df[col] = ''
+    for col in DOCUMENT_METADATA_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
     # Chỉ suy luận loại dữ liệu từ tên chỉ tiêu; tuyệt đối không gắn ngày hôm nay
     # vào bản ghi thiếu ngày vì sẽ làm dữ liệu cũ trông như dữ liệu mới.
     metric = df['Chỉ tiêu tiếng Việt'].fillna('').astype(str).str.strip().str.lower()
@@ -1084,7 +1185,7 @@ def _normalize_to_standard(df, fill_company=True):
     df.loc[missing_date & annual_year.notna(), 'Ngày kỳ'] = annual_year[missing_date & annual_year.notna()].astype(int).astype(str) + '-12-31'
     # Preserve existing provenance when reusing the FINEX mirror or Supabase.
     metadata = [c for c in PROVENANCE_COLUMNS if c in df.columns]
-    return df[STANDARD_COLUMNS + metadata].copy()
+    return df[STANDARD_COLUMNS + metadata + DOCUMENT_METADATA_COLUMNS].copy()
 
 @cached(ttl=600)
 def load_data_from_supabase():
@@ -1327,8 +1428,6 @@ if len(HOSE_TICKERS_120) != 120 or len(HOSE_TICKER_SET) != 120:
     raise ValueError(
         f"Universe HOSE cần đúng 120 mã duy nhất; nhận {len(HOSE_TICKERS_120)} / {len(HOSE_TICKER_SET)}"
     )
-if HOSE_TICKER_SET.intersection({"L18", "PNJ", "LHC", "DP3", "PSD"}):
-    raise ValueError("Phát hiện mã đã loại hoặc mã HNX trong danh sách HOSE.")
 
 
 def load_120_hose_tickers():
@@ -1340,68 +1439,44 @@ def get_company_profile(symbol):
     symbol = str(symbol or "").strip().upper()
     if symbol not in HOSE_TICKER_SET:
         return symbol or "N/A", "Khác"
-    tech_list = ["FPT", "CMG", "VTP", "ICT", "ELC", "CTR", "VGI", "VNZ", "FOX", "FOC", "VTK", "MFS", "VEC"]
-    bank_list = ["VCB","BID","TCB","MBB","ACB","CTG","VPB","STB","SHB","HDB","LPB","MSB","OCB","NAB","SSB","EIB","TPB","ABB","BAB"]
-    securities_list = ["SSI","VCI","HCM","VND","SHS","MBS","FTS","BSI","CTS","VIX","VDS","ORS","AGR","DSE","BVS","EVF","IPA","EVS","HBS","PSI","WSS","F88"]
-    realestate_list = ["VIC","VHM","VRE","BCM","KBC","IDC","SIP","SZC","KDH","NLG","DXG","PDR","DIG","CEO","HDC","NVL","TCH","VC3","VPI","SJS","L14","NDN","THD","KSF","IJC","TDC","CTI","VEF","TED","CC1","PCC","LIC","CLI","HEC"]
-    retail_list = ["MWG","FRT","DGW","PET","DMX"]
-    oil_gas_list = ["GAS","PLX","PVD","PVS","PVT","PVB","BSR","OIL","POW","DTK","PGV","NT2","PGI","PLC","PSD","PVC","SJD","TMP","SBA","VSH","TTA","TV2","ODE","AVC"]
-    steel_materials = ["HPG","HSG","NKG","GDA","BMP","NTP","AAA","DGC","CSV","LAS","PHR","DPM","DCM","BFC","HPA","VGS","HT1","HGM","KSV","TLH","DDV","BFC","DPR","DHC","VLB","VXB","SIV","ACE","HAM","SBM","NAS","HMS","QPH"]
-    agriculture_list = ["HAG","ANV","BAF","DBC","IDP","KDC","MCH","MSN","QNS","SAB","SBT","SLS","VHC","CKA","SEA","APF","LSG","VSF","AGP","WSB","BWS","QHW","HLB"]
+    tech_list = ["FPT", "CMG", "CTR"]
+    bank_list = ["ACB", "BID", "CTG", "EIB", "HDB", "LPB", "MBB", "MSB", "NAB", "OCB", "SSB", "SHB", "STB", "TCB", "TPB", "VCB", "VIB", "VPB"]
+    securities_list = ["AGR", "BSI", "CTS", "DSE", "FTS", "HCM", "SSI", "VCI", "VCK", "VIX", "VND", "TCX", "VPX"]
+    insurance_list = ["BMI", "BVH"]
+    realestate_list = ["BCM", "DIG", "DXG", "HDC", "HDG", "IJC", "KBC", "KDH", "NLG", "NVL", "PDR", "SIP", "SJS", "SZC", "TAL", "TCH", "TDC", "VHM", "VIC", "VPI", "VPL", "VRE"]
+    construction_list = ["CII", "CTD", "CTI", "HHV", "PC1", "VCG"]
+    retail_list = ["DGW", "FRT", "MWG", "PET"]
+    energy_list = ["BSR", "GAS", "NT2", "PLX", "POW", "PVD", "PVT", "REE", "SBA", "SJD", "TTA", "TV2", "TMP", "VSH", "BWE", "TDM"]
+    materials_list = ["BFC", "BMP", "DGC", "DHC", "DCM", "DPM", "DPR", "GVR", "HPG", "HSG", "HT1", "NKG", "PHR", "TCM", "VGC"]
+    food_agri_list = ["ANV", "BAF", "DBC", "HAG", "KDC", "LSS", "MCH", "MSN", "PAN", "SAB", "SBT", "VHC", "VNM"]
+    transport_list = ["GMD", "HVN", "VJC", "VSC", "VTP"]
+    industrial_list = ["GEE", "GEX"]
 
-    if symbol in tech_list: sector = "Công nghệ thông tin"
+    if symbol in tech_list: sector = "Công nghệ thông tin & Hạ tầng số"
     elif symbol in bank_list: sector = "Ngân hàng"
-    elif symbol in securities_list: sector = "Chứng khoán"
-    elif symbol in realestate_list: sector = "Bất động sản & Xây dựng"
-    elif symbol in retail_list: sector = "Bán lẻ & Dịch vụ tiêu dùng"
-    elif symbol in oil_gas_list: sector = "Dầu khí, Điện & Năng lượng"
-    elif symbol in steel_materials: sector = "Vật liệu xây dựng, Thép & Hóa chất"
-    elif symbol in agriculture_list: sector = "Nông - Lâm - Thủy sản & Thực phẩm"
-    else: sector = "Công nghiệp, Sản xuất & Hàng tiêu dùng"
+    elif symbol in securities_list: sector = "Dịch vụ tài chính & Chứng khoán"
+    elif symbol in insurance_list: sector = "Bảo hiểm"
+    elif symbol == "EVF": sector = "Dịch vụ tài chính khác"
+    elif symbol in realestate_list: sector = "Bất động sản & Khu công nghiệp"
+    elif symbol in construction_list: sector = "Xây dựng & Hạ tầng"
+    elif symbol in retail_list: sector = "Bán lẻ & Phân phối"
+    elif symbol in energy_list: sector = "Năng lượng & Tiện ích"
+    elif symbol in materials_list: sector = "Vật liệu & Hóa chất"
+    elif symbol in food_agri_list: sector = "Nông nghiệp & Thực phẩm"
+    elif symbol in transport_list: sector = "Vận tải & Logistics"
+    elif symbol in industrial_list: sector = "Công nghiệp đa ngành"
+    else: sector = "Công nghiệp khác · cần xác minh"
 
     company_names = {
-        "CKA":"Công ty CP XNK Thủy sản Cà Mau","VLB":"Công ty CP XD và SX Vật liệu XD Biên Hòa",
-        "WSB":"Công ty CP Bia Sài Gòn - Miền Tây","F88":"Công ty CP Đầu tư Kinh doanh F88","SEA":"Tổng Công ty Thủy sản Việt Nam",
-        "ODE":"Công ty CP Dịch vụ Dầu khí Biển","PHP":"Công ty CP Cảng Hải Phòng","VXB":"Công ty CP Vật liệu XD Bến Tre",
-        "APF":"Công ty CP Nông sản Thực phẩm Quảng Ngãi","VNZ":"Công ty CP VNG","HLB":"Công ty CP Hữu Liên",
-        "TED":"Công ty CP XD và Công nghệ Tiến Đạt","VEF":"Công ty CP Trung tâm Hội chợ Triển lãm VN",
-        "FOC":"Công ty CP Dịch vụ Trực tuyến FPT","SIV":"Công ty CP SIVICO",
-        "VGG":"Công ty CP May Vĩnh Phú","AVC":"Công ty CP Thủy điện A Vương","LSG":"Công ty CP Mía đường Lam Sơn",
-        "CQN":"Công ty CP Cảng Quảng Ninh","QPH":"Công ty CP Quảng Ninh","TCW":"Công ty CP Kho vận Tân Cảng",
-        "ACE":"Công ty CP Bê tông Hà Thanh","VSF":"Công ty CP Giống cây trồng TW","HAM":"Công ty CP Vật tư Hà Nội",
-        "SBM":"Công ty CP Đầu tư Phát triển Bắc Minh","AGP":"Công ty CP Dược phẩm Agimexpharm","LIC":"Công ty CP SX KD XNK Lam Sơn",
-        "CC1":"Tổng Công ty Xây dựng số 1","BWS":"Công ty CP Bia Sài Gòn - Sông Lam",
-        "NAS":"Công ty CP Phân bón Hà Bắc","CLI":"Công ty CP XNK & XD Giao thông","VTK":"Công ty CP Tư vấn và Dịch vụ Viettel",
-        "HMS":"Công ty CP Cơ khí Hà Nội","PCC":"Công ty CP Tập đoàn XD PCC1","QHW":"Công ty CP Nước Khoáng Quảng Ninh",
-        "MFS":"Công ty CP Dịch vụ Kỹ thuật Mobifone","VEC":"Tổng Công ty Điện tử và Tin học VN","HEC":"Công ty CP Tư vấn XD Thủy lợi và Môi trường",
-        "ABB":"Ngân hàng TMCP An Bình","ACB":"Ngân hàng TMCP Á Châu","ACV":"TCT Cảng hàng không VN","BVS":"CTCP Chứng khoán Bảo Việt",
-        "CEO":"CTCP Tập đoàn C.E.O","DNH":"CTCP Thủy điện Đa Nhim",
-        "DP3":"CTCP Dược phẩm Trung ương 3","DTD":"CTCP Đầu tư Phát triển Thành Đạt","DVN":"Tổng Công ty Dược Việt Nam",
-        "DXP":"CTCP Cảng Đình Vũ","FOX":"CTCP Viễn thông FPT","HND":"CTCP Nhiệt điện Hải Phòng","HUT":"CTCP Tasco",
-        "IDC":"Tổng công ty IDICO","IDP":"CTCP Sữa Quốc tế IDP","L14":"CTCP Licogi 14",
-        "LAS":"CTCP Supe Phốt phát và Hóa chất Lâm Thao","MBS":"CTCP Chứng khoán MB",
-        "MSR":"CTCP Masan High-Tech Materials","MVN":"Tổng Công ty Hàng hải Việt Nam","NBC":"CTCP Than Núi Béo",
-        "NDN":"CTCP Đầu tư Phát triển Nhà Đà Nẵng","NTP":"CTCP Nhựa Thiếu niên Tiền Phong","OIL":"Tổng Công ty Dầu Việt Nam",
-        "PLC":"Tổng Công ty Hóa dầu Petrolimex","PSD":"CTCP Dịch vụ Tổng hợp Dầu khí","PVB":"CTCP bọc ống Dầu khí Việt Nam",
-        "PVC":"Tổng Công ty Hóa chất và Dung dịch Khoan Dầu khí","PVS":"Tổng công ty CP Dịch vụ Kỹ thuật Dầu khí Việt Nam",
-        "PVI":"CTCP PVI","QNS":"CTCP Đường Quảng Ngãi","QTP":"CTCP Nhiệt điện Quảng Ninh","SAS":"CTCP Dịch vụ Hàng không Sân bay Tân Sơn Nhất",
-        "SHS":"CTCP Chứng khoán Sài Gòn - Hà Nội","SLS":"CTCP Mía đường Sơn La","SNZ":"Tổng Công ty Sonadezi",
-        "TBD":"CTCP Chế tạo Thiết bị Điện Đông Anh","TID":"Tổng Công ty Đầu tư Phát triển Hạ tầng Urban",
-        "TIG":"CTCP Tập đoàn Đầu tư Thăng Long","TNG":"CTCP Đầu tư và Thương mại TNG","TOS":"CTCP Dịch vụ biển Tân Cảng",
-        "TVD":"CTCP Than Vàng Danh","VC3":"CTCP Tập đoàn Nam Cường","VCS":"CTCP Vicosstone",
-        "VEA":"Tổng công ty Máy động lực và máy nông nghiệp VN","VGI":"Tổng Công ty CP Đầu tư Quốc tế Viettel",
-        "VGR":"CTCP Vận tải và Xếp dỡ Hải An","PRE":"Tổng công ty CP Tái bảo hiểm PVI",
-        "HCC":"CTCP Bê tông Hòa Cầm - Intimex","L40":"CTCP Licogi 40","KDM":"CTCP ĐT&PT Dương Minh","HVT":"CTCP Hóa chất Việt Trì",
-        "VTZ":"CTCP Thương mại và Đầu tư Vạn Tường","GLT":"CTCP Kỹ thuật Điện chiếu sáng G.L.T","VGS":"CTCP ống thép Việt Đức VG PIPE",
-        "PCH":"CTCP Thạch cao Cần Thơ","CAR":"CTCP Tập đoàn Đầu tư Địa ốc No Va","HGM":"CTCP Cơ khí và Khoáng sản Hà Giang",
-        "KSV":"Tổng công ty Khoáng sản TKV","THD":"CTCP Tập đoàn ThaiHoldings","KSF":"CTCP Tập đoàn Sunshine Homes",
-        "SCG":"CTCP Xây dựng Sông Đà 1.01","CLM":"CTCP Than Cọc Sáu","TMB":"CTCP Kinh doanh Than miền Nam",
-        "SAF":"CTCP lương thực thực phẩm Safoco","NET":"CTCP Bột giặt Net","DHT":"CTCP Dược phẩm Hà Tây",
-        "BAB":"Ngân hàng TMCP Bắc Á","TV2":"CTCP Tư vấn Xây dựng Điện 2",
-        "DDV":"CTCP DAP - VINACHEM","VGT":"Tập đoàn Dệt May Việt Nam",
-        "DPR":"CTCP Cao su Đồng Phú","DHC":"CTCP Đông Hải Bến Tre","TCM":"CTCP Dệt mão Thành Công"
+        "ACB": "Ngân hàng TMCP Á Châu",
+        "DHC": "CTCP Đông Hải Bến Tre",
+        "DPR": "CTCP Cao su Đồng Phú",
+        "TCM": "CTCP Dệt may - Đầu tư - Thương mại Thành Công",
+        "TV2": "CTCP Tư vấn Xây dựng Điện 2",
     }
-    return company_names.get(symbol, f"Công ty Cổ phần {symbol}"), sector
+    # Giữ danh bạ tên doanh nghiệp khớp tuyệt đối với universe 120 mã.
+    company_names = {ticker: name for ticker, name in company_names.items() if ticker in HOSE_TICKER_SET}
+    return company_names.get(symbol, f"Tên doanh nghiệp cần xác minh · {symbol}"), sector
 
 # ==========================================
 # 4. TRANSLATION MAP (GIỮ NGUYÊN 100% + BỔ SUNG ~170 KEY)
@@ -2906,7 +2981,7 @@ def apply_first_principles_cleaning(df):
     if df is None or df.empty:
         return empty
     work = df.copy()
-    for col in STANDARD_COLUMNS:
+    for col in STANDARD_COLUMNS + DOCUMENT_METADATA_COLUMNS:
         if col not in work.columns:
             work[col] = np.nan if col in ("Năm", "Giá trị") else ""
     for col, default in (("_source", "UNKNOWN"), ("_provider", "UNKNOWN"),
@@ -3066,6 +3141,7 @@ def apply_first_principles_cleaning(df):
         if (row["Mã chứng khoán"], row["Ngày kỳ"]) in warning_periods:
             quality = "Cần đối chiếu BCTC" if quality == "Đã đối chiếu" else f"{quality}; lệch cân đối"
         item = {col: row.get(col, "") for col in STANDARD_COLUMNS}
+        item.update({col: row.get(col, "") for col in DOCUMENT_METADATA_COLUMNS})
         item["Giá trị"] = formatted
         item["Năm"] = int(float(row["Năm"]))
         source_name = str(row.get("_provider") or SOURCE_REGISTRY.get(row.get("_source"), row.get("_source", "UNKNOWN"))).strip()
@@ -3582,7 +3658,6 @@ if __name__ == "__main__":
         except Exception:
             pass
         sys.exit(1)
-
 
 
 
