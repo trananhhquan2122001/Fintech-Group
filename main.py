@@ -1,7 +1,9 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v25.3 (120 HOSE + SOURCE/PERIOD AUDIT + SAFE RATIOS)
+FINEX VN STOCK DATABASE CRAWLER - v25.4 (120 HOSE + BLANK-ROW GATE + CANONICAL QUARTERS)
 ================================================================================
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
+  ✅ v25.4: Loại dòng thiếu khóa/nhãn rỗng trước khi lưu; không đổi số 0 tài chính hợp lệ;
+     chuẩn hóa quý trước khử trùng; xung đột cùng kỳ được giữ bản ưu tiên và gắn cờ.
   ✅ v25.3: Ghi nhãn nguyên bản, mã chỉ tiêu, kỳ nguồn, nhà cung cấp, URL và mức tin cậy;
      chỉ so sánh hai nguồn khi đơn vị/tiền tệ/phạm vi/chế độ kế toán tương thích;
      sửa nhầm nhãn VPS thành VNDirect; giữ số 0 BCTC; ROE/ROA năm dùng số dư bình quân,
@@ -3040,17 +3042,37 @@ def apply_first_principles_cleaning(df):
             work[col] = default
     before = len(work)
 
-    # Tier 1: schema, ticker allowlist, numeric/finite values.
+    # Tier 1: schema, ticker allowlist, required labels, numeric/finite values.
     work["Mã chứng khoán"] = work["Mã chứng khoán"].fillna("").astype(str).str.strip().str.upper()
     work["Chỉ tiêu tiếng Việt"] = work["Chỉ tiêu tiếng Việt"].fillna("").astype(str).str.strip()
+    for col in ("Loại báo cáo", "Loại kỳ", "Ngày kỳ"):
+        work[col] = work[col].fillna("").astype(str).str.strip()
     # Keep a canonical copy of the source number before pandas converts it to float.
     # This copy is used for CSV output so large BCTC amounts do not lose digits.
     work["_value_exact"] = work["Giá trị"].map(exact_numeric_text)
     work["Giá trị"] = pd.to_numeric(work["Giá trị"].astype(str).str.replace(",", "", regex=False).str.strip(), errors="coerce")
-    work = work[work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS)]
-    work = work[work["Chỉ tiêu tiếng Việt"].str.lower().ne("")]
-    work = work[work["Giá trị"].notna() & np.isfinite(work["Giá trị"])]
-    print(f"  [Tầng 1/5] Cấu trúc + danh mục + số hữu hạn: {len(work):,}/{before:,} dòng.")
+    placeholder_tokens = {"", "nan", "none", "null", "n/a", "na", "-", "--", "undefined"}
+    core_text_cols = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
+    missing_core = pd.Series(False, index=work.index)
+    for col in core_text_cols:
+        missing_core |= work[col].astype(str).str.strip().str.casefold().isin(placeholder_tokens)
+    numeric_valid = work["Giá trị"].notna() & np.isfinite(work["Giá trị"])
+    zero_valid_rows = int(((work["Giá trị"] == 0) & ~missing_core & work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS) & numeric_valid).sum())
+    zero_placeholder_rows = int(((work["Giá trị"] == 0) & missing_core).sum())
+    valid_rows = (
+        work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS)
+        & ~missing_core
+        & numeric_valid
+    )
+    removed_blank_or_invalid = int((~valid_rows).sum())
+    work = work.loc[valid_rows].copy()
+    if zero_placeholder_rows:
+        print(f"  [Tầng 1/5] 🧹 Loại {zero_placeholder_rows:,} dòng 0 thiếu khóa/nhãn (placeholder).")
+    if zero_valid_rows:
+        print(f"  [Tầng 1/5] ℹ️ Giữ {zero_valid_rows:,} số 0 có đủ mã/kỳ/ngày/chỉ tiêu; không coi số 0 thật là ô trống.")
+    if removed_blank_or_invalid:
+        print(f"  [Tầng 1/5] 🧹 Loại {removed_blank_or_invalid:,} dòng thiếu khóa/nhãn hoặc giá trị không hợp lệ.")
+    print(f"  [Tầng 1/5] Cấu trúc + danh mục + nhãn bắt buộc + số hữu hạn: {len(work):,}/{before:,} dòng.")
     if work.empty:
         return empty
 
@@ -3465,7 +3487,7 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.3 (HOSE 120 + SOURCE/PERIOD AUDIT)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.4 (HOSE 120 + BLANK/ZERO GATE + QUARTER DEDUPE)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
