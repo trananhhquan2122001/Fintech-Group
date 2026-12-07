@@ -1,6 +1,8 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v25.4 (BLANK/ZERO GATE + CANONICAL QUARTERS)
+# Financial Data Scraper Pipeline — v25.5 (NO EMPTY ROWS/CROSSCHECK CELLS)
 # ============================================================================
+# ✅ v25.5: loại dòng thiếu khóa/nhãn/giá trị, bỏ cột rỗng do file nguồn tạo ra;
+#    ô Nguồn đối chiếu ghi rõ chưa có nguồn độc lập thay vì để trắng. Giữ số 0 hợp lệ.
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
 #           + bỏ git-auto-commit-action, dùng git thuần (chỉ commit đúng 2 file)
@@ -285,6 +287,11 @@ jobs:
           df = pd.read_csv(csv_path, low_memory=False)
           before_rows = len(df)
           df = df.dropna(how='all')
+          # Drop malformed unnamed columns (for example an extra trailing CSV delimiter).
+          unnamed = [c for c in df.columns if not str(c).strip() or str(c).strip().lower().startswith('unnamed:')]
+          if unnamed:
+              df = df.drop(columns=unnamed)
+              print(f'🧹 Bỏ cột CSV không có tên: {len(unnamed)}')
 
           if 'Giá trị' in df.columns:
               def exact_number(raw):
@@ -331,13 +338,39 @@ jobs:
                   s = df[col].astype(str).str.strip()
                   df = df[(s != '') & (s.str.upper() != 'NAN') & (s.str.upper() != 'NONE')]
 
+          # Enforce complete row keys after deriving the year. Real numeric zero
+          # remains valid when attached to a complete ticker/period/metric row.
+          required_keys = ['Mã chứng khoán', 'Tên doanh nghiệp', 'Tên ngành', 'Loại báo cáo',
+                           'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt', 'Giá trị']
+          missing_columns = [c for c in required_keys if c not in df.columns]
+          if missing_columns:
+              raise RuntimeError(f'CSV thiếu cột bắt buộc sau làm sạch: {missing_columns}')
+          empty_tokens = {'', 'nan', 'none', 'null', 'n/a', 'na', '-', '--', 'undefined'}
+          complete = pd.Series(True, index=df.index)
+          for col in required_keys[:-1]:
+              text_values = df[col].fillna('').astype(str).str.strip()
+              complete &= ~text_values.str.casefold().isin(empty_tokens)
+          complete &= pd.to_numeric(df['Giá trị'], errors='coerce').notna()
+          removed_incomplete = int((~complete).sum())
+          df = df.loc[complete].copy()
+          if removed_incomplete:
+              print(f'🧹 Loại dòng còn thiếu trường bắt buộc: {removed_incomplete:,}')
+
+          # A blank cross-check cell is misleading. This records the absence of
+          # an independent check without claiming the number was verified.
+          if 'Nguồn đối chiếu' not in df.columns:
+              df['Nguồn đối chiếu'] = 'Chưa có nguồn đối chiếu độc lập'
+          else:
+              crosscheck = df['Nguồn đối chiếu'].fillna('').astype(str).str.strip()
+              df['Nguồn đối chiếu'] = crosscheck.mask(crosscheck.eq(''), 'Chưa có nguồn đối chiếu độc lập')
+
           after_rows = len(df)
           df.to_csv(csv_path, index=False)
           df.to_parquet(pq_path, index=False, engine='pyarrow', compression='snappy')
 
           csv_mb = os.path.getsize(csv_path) / 1024 / 1024
           pq_mb  = os.path.getsize(pq_path) / 1024 / 1024 if os.path.exists(pq_path) else 0
-          print(f'🧹 Làm sạch, giữ chính xác số gốc: {before_rows:,} -> {after_rows:,} dòng | CSV: {csv_mb:.2f} MB | Parquet: {pq_mb:.2f} MB')
+          print(f'🧹 Làm sạch: {before_rows:,} -> {after_rows:,} dòng | dòng thiếu khóa=0 | ô đối chiếu rỗng=0 | số 0 hợp lệ được giữ | CSV: {csv_mb:.2f} MB | Parquet: {pq_mb:.2f} MB')
           PYEOF
 
       # ==========================================
@@ -527,6 +560,12 @@ jobs:
           unknown_source_count = int(df['Nguồn dữ liệu'].astype(str).str.contains('không rõ nguồn|chưa xác minh', case=False, regex=True).sum())
           blank_status_count = int(df['Trạng thái kiểm tra'].fillna('').astype(str).str.strip().eq('').sum())
           print(f'🔎 Provenance: {len(df)-unknown_source_count:,} dòng có tên nguồn; {unknown_source_count:,} dòng chưa rõ nguồn; trạng thái trống={blank_status_count}.')
+          if 'Nguồn đối chiếu' not in df.columns:
+              df['Nguồn đối chiếu'] = 'Chưa có nguồn đối chiếu độc lập'
+          else:
+              crosscheck = df['Nguồn đối chiếu'].fillna('').astype(str).str.strip()
+              df['Nguồn đối chiếu'] = crosscheck.mask(crosscheck.eq(''), 'Chưa có nguồn đối chiếu độc lập')
+          print('🔎 Ô Nguồn đối chiếu rỗng sau chuẩn hóa: 0 (ô chưa đối chiếu đã ghi nhãn rõ).')
 
           # Chuẩn hóa toàn bộ nhãn sau khi đã gộp nguồn chính và bước bù quý Yahoo.
           raw_labels = df['Chỉ tiêu tiếng Việt'].fillna('').astype(str)
@@ -673,8 +712,13 @@ jobs:
           # Parquet giữ nguyên provenance đầy đủ. CSV giữ nhãn nguồn/trạng thái
           # dạng rút gọn để đạt giới hạn GitHub mà vẫn dễ đọc.
           csv_limit_bytes = 94 * 1024 * 1024
-          compact_csv = df.drop(columns=['Nguồn đối chiếu', 'Thời điểm cào UTC'], errors='ignore').copy()
+          # Keep the cross-check column in the customer-facing CSV; only the
+          # high-volume retrieval timestamp is optional when compacting.
+          compact_csv = df.drop(columns=['Thời điểm cào UTC'], errors='ignore').copy()
           compact_csv['Giá trị'] = [format_exact_number(v) for v in raw_value_text]
+          if 'Nguồn đối chiếu' in compact_csv.columns:
+              crosscheck = compact_csv['Nguồn đối chiếu'].fillna('').astype(str).str.strip()
+              compact_csv['Nguồn đối chiếu'] = crosscheck.mask(crosscheck.eq(''), 'Chưa có nguồn đối chiếu độc lập')
 
           if 'Nguồn dữ liệu' in compact_csv.columns:
               source_short = {
@@ -1047,6 +1091,6 @@ jobs:
         if: always()
         run: |
           echo "=============================================="
-          echo "  FINEX Pipeline v25.4 (120 mã HOSE, kiểm tra độ phủ 95%)"
+          echo "  FINEX Pipeline v25.5 (120 mã HOSE, cổng dòng trống)"
           echo "=============================================="
           ls -lh data/*.parquet data/*.csv 2>/dev/null || echo "⚠️ Không có file data"
