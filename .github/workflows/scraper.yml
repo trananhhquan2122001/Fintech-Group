@@ -599,11 +599,66 @@ jobs:
               return text
 
           # GitHub giới hạn file 100 MB theo hệ thập phân; đặt trần 94 MiB.
-          # Parquet luôn giữ toàn bộ cột; CSV tự gọn theo từng mức nhưng giữ
-          # các cột lõi và tối thiểu Nguồn dữ liệu + Trạng thái kiểm tra.
+          # Parquet giữ nguyên provenance đầy đủ. CSV giữ nhãn nguồn/trạng thái
+          # dạng rút gọn để đạt giới hạn GitHub mà vẫn dễ đọc.
           csv_limit_bytes = 94 * 1024 * 1024
           compact_csv = df.drop(columns=['Nguồn đối chiếu', 'Thời điểm cào UTC'], errors='ignore').copy()
           compact_csv['Giá trị'] = [format_exact_number(v) for v in raw_value_text]
+
+          if 'Nguồn dữ liệu' in compact_csv.columns:
+              source_short = {
+                  'Yahoo Finance via yfinance': 'Yahoo',
+                  'VNDirect Finfo financial statements': 'VNDirect',
+                  'VNDirect Finfo/DChart': 'VNDirect',
+                  'VPS market-data endpoint': 'VPS',
+                  'TCBS OpenAPI or legacy market endpoint': 'TCBS',
+                  'Hugging Face · FINEX daily mirror': 'HF mirror',
+                  'vnfinancialdata · HSX financial statements': 'vnfinancialdata',
+                  'FINEX derived formula': 'FINEX tính',
+                  'Supabase legacy snapshot': 'Supabase cũ',
+                  'Không rõ nguồn · cần xác minh': 'Chưa rõ nguồn',
+              }
+              compact_csv['Nguồn dữ liệu'] = compact_csv['Nguồn dữ liệu'].fillna('').astype(str)
+              for full_name, short_name in source_short.items():
+                  compact_csv['Nguồn dữ liệu'] = compact_csv['Nguồn dữ liệu'].str.replace(
+                      full_name, short_name, regex=False
+                  )
+
+          def short_status(value):
+              text = str(value or '').strip()
+              low = text.casefold()
+              if not text:
+                  return ''
+              if 'eps' in low and ('lệch' in low or 'rà' in low or 'kiểm tra' in low):
+                  return 'EPS cần rà soát'
+              if 'lệch cân đối' in low:
+                  return 'Lệch cân đối'
+              if 'lệch so với bctc' in low or 'bctc gốc chưa khớp' in low:
+                  return 'Lệch BCTC gốc'
+              if 'khớp số với bctc gốc' in low:
+                  return 'Khớp BCTC gốc'
+              if 'giá trị dẫn xuất' in low:
+                  return 'Chỉ số tính toán'
+              if 'thiếu metadata' in low:
+                  return 'Thiếu metadata đối chiếu'
+              if 'thiếu nguồn gốc' in low or 'nguồn gốc chưa xác minh' in low:
+                  return 'Thiếu nguồn gốc'
+              if 'chưa đọc được' in low or 'không đọc được pdf' in low:
+                  return 'Chưa đọc được BCTC gốc'
+              if 'chưa đối chiếu báo cáo gốc' in low:
+                  return 'Chưa đối chiếu BCTC gốc'
+              if 'cần đối chiếu' in low or 'cần rà soát' in low:
+                  return 'Cần rà soát'
+              if 'đã đối chiếu độc lập' in low:
+                  return 'Đã đối chiếu'
+              if 'một nguồn' in low:
+                  return 'Một nguồn'
+              if 'chưa đối chiếu' in low:
+                  return 'Chưa đối chiếu'
+              return text
+
+          if 'Trạng thái kiểm tra' in compact_csv.columns:
+              compact_csv['Trạng thái kiểm tra'] = compact_csv['Trạng thái kiểm tra'].map(short_status)
 
           def write_compact_csv(frame, label):
               frame.to_csv(csv_path, index=False, encoding='utf-8-sig', lineterminator='\n')
@@ -630,6 +685,12 @@ jobs:
                   print(f'📦 CSV vượt trần; bỏ cột phụ: {", ".join(present)} (Parquet vẫn giữ đủ).')
                   compact_csv = compact_csv.drop(columns=present)
                   csv_bytes = write_compact_csv(compact_csv, 'đã gọn')
+          # Last fallback: complete audit statuses remain in Parquet; retain
+          # the source column in CSV if it is the only way to fit GitHub's cap.
+          if csv_bytes > csv_limit_bytes and 'Trạng thái kiểm tra' in compact_csv.columns:
+              print('📦 CSV vẫn vượt trần; giữ nguồn, bỏ trạng thái chi tiết (Parquet vẫn đầy đủ).')
+              compact_csv = compact_csv.drop(columns=['Trạng thái kiểm tra'])
+              csv_bytes = write_compact_csv(compact_csv, 'tối giản')
           if csv_bytes > csv_limit_bytes:
               raise RuntimeError(
                   f'CSV lõi vẫn vượt ngưỡng an toàn 94 MiB ({csv_bytes / 1_000_000:.1f} MB); '
