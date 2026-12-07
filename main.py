@@ -546,13 +546,19 @@ def _emergency_save(signum, frame):
         if _ALL_RECORDS_GLOBAL:
             df = pd.DataFrame(_ALL_RECORDS_GLOBAL)
             os.makedirs('data', exist_ok=True)
+            # Raw provider records can mix int years with year strings. CSV is
+            # the safest/fastest emergency format and preserves the partial run.
+            if 'Năm' in df.columns:
+                df['Năm'] = df['Năm'].map(
+                    lambda value: '' if value is None or pd.isna(value) else str(value).strip()
+                )
             df.to_csv('data/_emergency_backup.csv', index=False, encoding='utf-8-sig')
-            df.to_parquet('data/_emergency_backup.parquet', engine='pyarrow', index=False)
             q = len(df[df.get('Loại kỳ') == 'Quý']) if 'Loại kỳ' in df.columns else 0
-            print(f"  ✅ Đã lưu {len(df):,} dòng (Quý: {q:,})!")
+            print(f"  ✅ Đã lưu CSV khẩn cấp {len(df):,} dòng (Quý: {q:,}); bỏ Parquet để tránh lỗi schema khi đang bị dừng.")
     except Exception as e:
         print(f"  ❌ Lưu khẩn cấp lỗi: {e}")
-    sys.exit(0)
+    # A partial run must remain a failed workflow; do not report success.
+    sys.exit(128 + int(signum))
 
 signal.signal(signal.SIGTERM, _emergency_save)
 signal.signal(signal.SIGINT, _emergency_save)
@@ -3125,8 +3131,21 @@ def apply_first_principles_cleaning(df):
         work.loc[missing_provider, "_provider"] = mapped_provider.fillna("Không rõ nguồn · cần xác minh")
     independent_sources = {"VN_FINANCIAL", "YFINANCE", "YF_QUARTER", "VNDIRECT_BCTC", "OFFICIAL_FILING"}
     work = work.sort_values(["_priority", "_fetched_at"], ascending=[True, False], kind="stable")
-    audit_rows = []
-    for _, group in work.groupby(keys, dropna=False, sort=False):
+    # Assign group ids once and do detailed Python-level reconciliation only
+    # for duplicated keys. The previous loop visited every one of ~460k rows
+    # as a separate group, causing the 20-minute workflow timeout.
+    work["_audit_group_id"] = work.groupby(keys, dropna=False, sort=False).ngroup()
+    group_sizes = work.groupby("_audit_group_id", sort=False).size()
+    duplicate_group_ids = set(group_sizes[group_sizes.gt(1)].index.tolist())
+    winner_rows = work.drop_duplicates("_audit_group_id", keep="first").copy()
+    winner_rows["_audit_sources"] = ""
+    winner_rows["_audit_count"] = 0
+    winner_rows["_recorded_provider_count"] = 0
+    winner_rows["_comparable_sources"] = ""
+    winner_rows["_audit_status"] = "Chưa đối chiếu độc lập"
+    audit_by_group = {}
+    duplicate_rows = work[work["_audit_group_id"].isin(duplicate_group_ids)]
+    for group_id, group in duplicate_rows.groupby("_audit_group_id", sort=False):
         independent = group[group["_source"].isin(independent_sources)]
         # Two APIs are only a numeric cross-check when currency, unit,
         # accounting basis, and consolidation scope are explicit and equal.
@@ -3164,14 +3183,23 @@ def apply_first_principles_cleaning(df):
                   else "Một nguồn độc lập" if source_count == 1
                   else "Chưa đối chiếu: thiếu metadata tương thích" if recorded_provider_count > 1
                   else "Chưa đối chiếu độc lập")
-        winner = group.iloc[0].copy()
-        winner["_audit_sources"] = " | ".join(str(x) for x in source_values.index.tolist())
-        winner["_audit_count"] = source_count
-        winner["_recorded_provider_count"] = recorded_provider_count
-        winner["_comparable_sources"] = " | ".join(str(x) for x in source_values.index.tolist())
-        winner["_audit_status"] = status
-        audit_rows.append(winner)
-    work = pd.DataFrame(audit_rows).reset_index(drop=True)
+        source_names = " | ".join(str(x) for x in source_values.index.tolist())
+        audit_by_group[group_id] = {
+            "_audit_sources": source_names,
+            "_audit_count": source_count,
+            "_recorded_provider_count": recorded_provider_count,
+            "_comparable_sources": source_names,
+            "_audit_status": status,
+        }
+    if audit_by_group:
+        audit_map = pd.DataFrame.from_dict(audit_by_group, orient="index")
+        audit_map.index.name = "_audit_group_id"
+        audit_map = audit_map.reindex(columns=["_audit_sources", "_audit_count", "_recorded_provider_count", "_comparable_sources", "_audit_status"])
+        winner_rows = winner_rows.set_index("_audit_group_id", drop=False)
+        for col in audit_map.columns:
+            winner_rows[col] = audit_map[col].reindex(winner_rows.index).combine_first(winner_rows[col])
+        winner_rows = winner_rows.reset_index(drop=True)
+    work = winner_rows
     conflicts = int(work["_audit_status"].astype(str).str.startswith("Cần đối chiếu").sum())
     print(f"  [Tầng 4/5] Đối chiếu nguồn: {len(work):,} chỉ tiêu; {conflicts:,} lệch quá ngưỡng.")
 
@@ -3465,6 +3493,8 @@ def main():
             r.setdefault('_raw_item_code', '')
             r.setdefault('_raw_period_date', str(r.get('Ngày kỳ', '') or ''))
             r.setdefault('_source_url', '')
+            year_value = pd.to_numeric(pd.Series([r.get('Năm')]), errors='coerce').iloc[0]
+            r['Năm'] = str(int(year_value)) if pd.notna(year_value) else ''
             lab = force_vietnamese_label(r.get('Chỉ tiêu tiếng Việt'), r.get('Loại báo cáo'))
             if lab is None:
                 dropped += 1
