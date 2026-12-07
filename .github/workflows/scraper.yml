@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v23.0 (SOURCE QUALITY + ZERO-PRESERVING)
+# Financial Data Scraper Pipeline — v25.4 (BLANK/ZERO GATE + CANONICAL QUARTERS)
 # ============================================================================
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
@@ -456,6 +456,7 @@ jobs:
           python << 'PYEOF'
           import pandas as pd
           import os, sys, re, math
+          from decimal import Decimal, InvalidOperation
           import main as finex_dictionary
 
           csv_path = 'data/vietnam_stock_database_tong_hop.csv'
@@ -475,11 +476,40 @@ jobs:
               sys.exit(1)
           ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
           expected_tickers = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
-          required = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Chỉ tiêu tiếng Việt', 'Giá trị']
+          required = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt', 'Giá trị']
           missing = [c for c in required if c not in df.columns]
           if missing:
               print(f'❌ Thiếu cột bắt buộc: {missing}')
               sys.exit(1)
+
+          # Derive a missing year from a valid period date before row checks.
+          date_year_for_rows = pd.to_datetime(df['Ngày kỳ'], errors='coerce').dt.year
+          year_text_for_rows = df['Năm'].fillna('').astype(str).str.strip()
+          year_missing = year_text_for_rows.str.casefold().isin({'', 'nan', 'none', 'null'})
+          if year_missing.any():
+              year_text_for_rows.loc[year_missing] = date_year_for_rows.loc[year_missing].astype('Int64').astype(str)
+              year_text_for_rows = year_text_for_rows.replace({'<NA>': ''})
+              df['Năm'] = year_text_for_rows
+
+          # Drop genuinely empty/malformed records, including 0 placeholders
+          # with no ticker, statement, period, date, or metric. Keep a reported
+          # zero when it is attached to a complete financial-statement row.
+          row_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
+          placeholder_tokens = {'', 'nan', 'none', 'null', 'n/a', 'na', '-', '--', 'undefined'}
+          missing_key = pd.Series(False, index=df.index)
+          for column in row_keys:
+              missing_key |= df[column].fillna('').astype(str).str.strip().str.casefold().isin(placeholder_tokens)
+          numeric_values = pd.to_numeric(df['Giá trị'], errors='coerce')
+          invalid_numeric = numeric_values.isna() | ~numeric_values.map(math.isfinite)
+          blank_zero_rows = int((missing_key & numeric_values.eq(0)).sum())
+          empty_or_bad = missing_key | invalid_numeric
+          removed_bad_rows = int(empty_or_bad.sum())
+          if removed_bad_rows:
+              df = df.loc[~empty_or_bad].copy()
+              numeric_values = numeric_values.loc[~empty_or_bad]
+          print(f'🧹 Dòng rỗng/không hợp lệ bị loại: {removed_bad_rows:,}; trong đó 0 placeholder: {blank_zero_rows:,}.')
+          valid_zero_rows = int(numeric_values.eq(0).sum())
+          print(f'ℹ️ Giữ {valid_zero_rows:,} số 0 có đủ mã, kỳ, ngày và chỉ tiêu; không tự coi số 0 thật là ô trống.')
 
           # Không để trống provenance: ghi rõ các dòng cũ chưa rõ nguồn, không gán nguồn giả.
           for column, default in (
@@ -515,12 +545,53 @@ jobs:
           if remaining_english.any():
               samples = df.loc[remaining_english, 'Chỉ tiêu tiếng Việt'].drop_duplicates().head(20).tolist()
               raise RuntimeError(f'Cổng dịch chặn {int(remaining_english.sum())} nhãn còn tiếng Anh: {samples}')
+          # Normalize `Quý 1..4` to `Quý` only when its quarter number agrees
+          # with the period-end date. Keep and flag inconsistent pairs.
+          period_text = df['Loại kỳ'].fillna('').astype(str).str.strip()
+          quarter_number = pd.to_numeric(
+              period_text.str.extract(r'(?i)^(?:quý|quarter)\s*([1-4])$', expand=False),
+              errors='coerce'
+          )
+          period_dates = pd.to_datetime(df['Ngày kỳ'], errors='coerce')
+          date_month = period_dates.dt.month
+          date_quarter = ((date_month - 1) // 3 + 1)
+          quarter_end_month = date_month.isin([3, 6, 9, 12])
+          quarter_matches_date = quarter_number.notna() & quarter_end_month & quarter_number.eq(date_quarter)
+          quarter_mismatch = quarter_number.notna() & ~quarter_matches_date
+          normalized_quarter_count = int(quarter_matches_date.sum())
+          df.loc[quarter_matches_date, 'Loại kỳ'] = 'Quý'
+          if quarter_mismatch.any():
+              notes = df.loc[quarter_mismatch, 'Trạng thái kiểm tra'].fillna('').astype(str)
+              note = 'Kỳ quý không khớp ngày; cần xác minh'
+              df.loc[quarter_mismatch, 'Trạng thái kiểm tra'] = notes.map(lambda x: f'{x}; {note}' if x.strip() else note)
+          print(f'🗓️ Chuẩn hóa {normalized_quarter_count:,} nhãn Quý 1–4 có ngày kỳ khớp; gắn cờ {int(quarter_mismatch.sum()):,} dòng không khớp.')
+
           dedup_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
           dedup_keys = [column for column in dedup_keys if column in df.columns]
           before_dedup = len(df)
-          # Dòng main.py đã qua chọn nguồn ưu tiên; dữ liệu bù quý chỉ lấp dòng thiếu.
+          # If the same normalized period has conflicting values, keep the
+          # first row (main crawler runs before the supplemental fetch) and
+          # retain an explicit audit note instead of silently hiding conflict.
+          def exact_dedupe_value(raw):
+              try:
+                  value = Decimal(str(raw).strip().replace(',', ''))
+                  if not value.is_finite():
+                      return None
+                  return format(value.normalize(), 'f')
+              except (InvalidOperation, ValueError):
+                  return None
+          df['_dedupe_value'] = df['Giá trị'].map(exact_dedupe_value)
+          distinct_values = df.groupby(dedup_keys, dropna=False, sort=False)['_dedupe_value'].transform('nunique')
+          first_row = ~df.duplicated(subset=dedup_keys, keep='first')
+          conflict_winner = distinct_values.gt(1) & first_row
+          if conflict_winner.any():
+              note = 'Trùng kỳ có giá trị khác; giữ bản xuất hiện trước, cần xác minh'
+              old = df.loc[conflict_winner, 'Trạng thái kiểm tra'].fillna('').astype(str)
+              df.loc[conflict_winner, 'Trạng thái kiểm tra'] = old.map(lambda x: f'{x}; {note}' if x.strip() else note)
+          duplicate_rows = int(df.duplicated(subset=dedup_keys, keep='first').sum())
+          df = df.drop(columns=['_dedupe_value'])
           df = df.drop_duplicates(subset=dedup_keys, keep='first')
-          print(f'🌐 Cổng từ điển: chuẩn hóa {translated_count:,} nhãn; loại {rejected_count:,} nhãn rỗng/không dịch; gộp trùng {before_dedup-len(df):,} dòng.')
+          print(f'🌐 Cổng từ điển/kỳ: chuẩn hóa {translated_count:,} nhãn; loại {rejected_count:,} nhãn; chuẩn hóa {normalized_quarter_count:,} quý; gộp {duplicate_rows:,} dòng trùng; xung đột giá trị={int(conflict_winner.sum()):,}.')
 
           total = len(df)
           tickers = df['Mã chứng khoán'].nunique() if 'Mã chứng khoán' in df.columns else 0
@@ -629,6 +700,10 @@ jobs:
               low = text.casefold()
               if not text:
                   return ''
+              if 'trùng kỳ có giá trị khác' in low:
+                  return 'Kỳ trùng lệch giá trị'
+              if 'kỳ quý không khớp ngày' in low:
+                  return 'Kỳ/ngày quý lệch'
               if 'eps' in low and ('lệch' in low or 'rà' in low or 'kiểm tra' in low):
                   return 'EPS cần rà soát'
               if 'lệch cân đối' in low:
@@ -972,6 +1047,6 @@ jobs:
         if: always()
         run: |
           echo "=============================================="
-          echo "  FINEX Pipeline v25.3 (120 mã HOSE, kiểm tra độ phủ 95%)"
+          echo "  FINEX Pipeline v25.4 (120 mã HOSE, kiểm tra độ phủ 95%)"
           echo "=============================================="
           ls -lh data/*.parquet data/*.csv 2>/dev/null || echo "⚠️ Không có file data"
