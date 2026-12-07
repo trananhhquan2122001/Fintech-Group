@@ -1,6 +1,10 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v25.4 (120 HOSE + BLANK-ROW GATE + CANONICAL QUARTERS)
+FINEX VN STOCK DATABASE CRAWLER - v25.5 (120 HOSE + NO EMPTY ROWS/CROSSCHECK CELLS)
 ================================================================================
+Changelog v25.5:
+  ✅ Bỏ bản ghi thiếu mã/kỳ/ngày/chỉ tiêu/giá trị trước khi xuất; không biến ô trống hoặc dấu gạch thành 0.
+  ✅ Cột Nguồn đối chiếu không còn để rỗng: ghi rõ chưa có nguồn độc lập nếu chưa đối chiếu.
+  ✅ Giữ số 0 có đủ khóa dữ liệu; số 0 là số liệu thật không bị xóa hàng loạt.
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
   ✅ v25.4: Loại dòng thiếu khóa/nhãn rỗng trước khi lưu; không đổi số 0 tài chính hợp lệ;
      chuẩn hóa quý trước khử trùng; xung đột cùng kỳ được giữ bản ưu tiên và gắn cờ.
@@ -3242,6 +3246,14 @@ def apply_first_principles_cleaning(df):
             print(f"  ⚠️ Không chạy được kiểm tra cân đối BCTC: {type(exc).__name__}")
 
     output_rows = []
+    def has_export_text(value):
+        try:
+            if value is None or pd.isna(value):
+                return False
+        except (TypeError, ValueError):
+            pass
+        return str(value).strip().casefold() not in {"", "nan", "none", "null", "n/a", "-", "--"}
+
     for row in work.to_dict("records"):
         value = float(row["Giá trị"])
         if not math.isfinite(value):
@@ -3257,9 +3269,18 @@ def apply_first_principles_cleaning(df):
         item.update({col: row.get(col, "") for col in DOCUMENT_METADATA_COLUMNS})
         item["Giá trị"] = formatted
         item["Năm"] = int(float(row["Năm"]))
+        profile_name, profile_sector = get_company_profile(str(item.get("Mã chứng khoán", "")))
+        if not has_export_text(item.get("Tên doanh nghiệp")):
+            item["Tên doanh nghiệp"] = profile_name or "Chưa có tên doanh nghiệp"
+        if not has_export_text(item.get("Tên ngành")):
+            item["Tên ngành"] = profile_sector or "Chưa phân loại ngành"
         source_name = str(row.get("_provider") or SOURCE_REGISTRY.get(row.get("_source"), row.get("_source", "UNKNOWN"))).strip()
         item["Nguồn dữ liệu"] = source_name or "Không rõ nguồn · cần xác minh"
-        item["Nguồn đối chiếu"] = str(row.get("_audit_sources", ""))
+        # Empty cross-check cells are ambiguous in exported tables. State clearly
+        # when an independent source was not available; never imply a match.
+        crosscheck_value = row.get("_audit_sources", "")
+        crosscheck_sources = str(crosscheck_value).strip() if has_export_text(crosscheck_value) else ""
+        item["Nguồn đối chiếu"] = crosscheck_sources or "Chưa có nguồn đối chiếu độc lập"
         item["Thời điểm cào UTC"] = str(row.get("_fetched_at", ""))
         item["Nhãn nguồn nguyên bản"] = str(row.get("_source_label", row.get("_raw_metric_label", "")) or "")
         item["Mã chỉ tiêu nguồn"] = str(row.get("_source_item_code", row.get("_raw_item_code", "")) or "")
@@ -3274,6 +3295,10 @@ def apply_first_principles_cleaning(df):
         metric_name = str(item.get("Chỉ tiêu tiếng Việt", "")).strip().lower()
         if metric_name in {"lãi cơ bản trên cổ phiếu", "lãi suy giảm trên cổ phiếu"} and abs(value) > 1_000_000:
             quality = f"{quality}; EPS ngoại lệ >1.000.000 đồng/cp, cần kiểm tra BCTC gốc"
+        report_name = str(item.get("Loại báo cáo", "")).casefold()
+        is_financial_statement = any(token in report_name for token in ("bảng cân đối", "kết quả kinh doanh", "lưu chuyển tiền"))
+        if value == 0 and is_financial_statement and str(row.get("_source", "")).strip().upper() != "DERIVED":
+            quality = f"{quality}; giá trị 0 từ nguồn, cần xác minh BCTC gốc"
         item["Trạng thái kiểm tra"] = quality
         item["Số nguồn đối chiếu"] = int(row.get("_audit_count", 0))
         status_text = str(quality).casefold()
@@ -3285,9 +3310,35 @@ def apply_first_principles_cleaning(df):
             item["Mức độ tin cậy"] = "E · chỉ số tính toán"
         else:
             item["Mức độ tin cậy"] = "C · một nguồn/chưa xác minh"
+        # Do not publish visually blank records. Optional audit/document fields
+        # may be blank when the provider does not expose them, but core fields
+        # and the cross-check cell must always be explicit.
+        if not all(has_export_text(item.get(col, "")) for col in (
+            "Mã chứng khoán", "Tên doanh nghiệp", "Tên ngành", "Loại báo cáo",
+            "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt", "Giá trị",
+            "Nguồn dữ liệu", "Nguồn đối chiếu", "Trạng thái kiểm tra",
+        )):
+            continue
         output_rows.append(item)
     result = pd.DataFrame(output_rows, columns=OUTPUT_COLUMNS)
-    print(f"  [Tầng 5/5] Chốt lưu: {len(result):,} dòng; {result['Nguồn dữ liệu'].nunique() if not result.empty else 0} nguồn/provider.")
+    # Final defensive gate: no empty required text or non-finite/missing value.
+    if not result.empty:
+        required_text = [
+            "Mã chứng khoán", "Tên doanh nghiệp", "Tên ngành", "Loại báo cáo",
+            "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt", "Nguồn dữ liệu",
+            "Nguồn đối chiếu", "Trạng thái kiểm tra",
+        ]
+        for col in required_text:
+            result[col] = result[col].fillna("").astype(str).str.strip()
+        numeric_value = pd.to_numeric(result["Giá trị"], errors="coerce")
+        valid = numeric_value.notna() & np.isfinite(numeric_value)
+        for col in required_text:
+            valid &= ~result[col].str.casefold().isin({"", "nan", "none", "null", "n/a", "-", "--"})
+        removed_final = int((~valid).sum())
+        result = result.loc[valid].copy()
+        if removed_final:
+            print(f"  [Tầng 5/5] 🧹 Cổng xuất loại {removed_final:,} dòng còn thiếu trường bắt buộc.")
+    print(f"  [Tầng 5/5] Chốt lưu: {len(result):,} dòng; {result['Nguồn dữ liệu'].nunique() if not result.empty else 0} nguồn/provider; ô đối chiếu rỗng=0.")
     return result
 
 # ==========================================
@@ -3690,7 +3741,7 @@ def main():
         if derived:
             df_der = pd.DataFrame(derived)[STANDARD_COLUMNS]
             df_der["Nguồn dữ liệu"] = SOURCE_REGISTRY["DERIVED"]
-            df_der["Nguồn đối chiếu"] = ""
+            df_der["Nguồn đối chiếu"] = "Không áp dụng · chỉ số do FINEX tính"
             df_der["Thời điểm cào UTC"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
             df_der["Trạng thái kiểm tra"] = "Giá trị dẫn xuất · kiểm tra công thức"
             df_der["Số nguồn đối chiếu"] = 0
@@ -3727,6 +3778,9 @@ def main():
         missing_status = df_clean['Trạng thái kiểm tra'].fillna('').astype(str).str.strip().eq('').sum()
         if missing_status:
             raise RuntimeError(f"Chặn xuất dữ liệu: còn {int(missing_status):,} dòng thiếu trạng thái kiểm tra.")
+        missing_crosscheck = df_clean['Nguồn đối chiếu'].fillna('').astype(str).str.strip().eq('').sum()
+        if missing_crosscheck:
+            raise RuntimeError(f"Chặn xuất dữ liệu: còn {int(missing_crosscheck):,} dòng có ô đối chiếu rỗng.")
         unknown_source = df_clean['Nguồn dữ liệu'].astype(str).str.contains(
             'không rõ nguồn|chưa xác minh', case=False, regex=True, na=False
         )
