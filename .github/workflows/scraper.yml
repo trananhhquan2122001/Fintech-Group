@@ -954,40 +954,47 @@ jobs:
           # CSV có thể được rút gọn để nằm dưới giới hạn GitHub. Hồ sơ doanh nghiệp
           # đầy đủ luôn còn trong Parquet; khôi phục tên/ngành trước khi gửi Supabase.
           profile_fields = {'Tên doanh nghiệp': 'company_name', 'Tên ngành': 'sector'}
-          missing_profile_fields = [c for c in profile_fields if c not in df.columns]
-          blank_profile_fields = [
-              c for c in profile_fields if c in df.columns and df[c].fillna('').astype(str).str.strip().eq('').any()
-          ]
-          if missing_profile_fields or blank_profile_fields:
-              parquet_path = 'data/vietnam_stock_database.parquet'
-              if not os.path.exists(parquet_path):
-                  raise RuntimeError(
-                      'CSV gọn thiếu tên doanh nghiệp/ngành và không tìm thấy Parquet đầy đủ để bổ sung.'
-                  )
-              profile = pd.read_parquet(
-                  parquet_path,
-                  columns=['Mã chứng khoán', 'Tên doanh nghiệp', 'Tên ngành']
-              )
-              profile['Mã chứng khoán'] = profile['Mã chứng khoán'].astype(str).str.strip().str.upper()
-              profile = profile.dropna(subset=['Mã chứng khoán'])
-              profile = profile.drop_duplicates(subset=['Mã chứng khoán'], keep='last').set_index('Mã chứng khoán')
-              if 'Mã chứng khoán' not in df.columns:
-                  raise RuntimeError('CSV thiếu cột Mã chứng khoán nên không thể nối hồ sơ từ Parquet.')
-              tickers_for_profile = df['Mã chứng khoán'].astype(str).str.strip().str.upper()
+          # Do not keep the last ticker row: its profile can be blank while an earlier row is valid.
+          if 'Mã chứng khoán' not in df.columns:
+              raise RuntimeError('CSV thiếu cột Mã chứng khoán nên không thể nối hồ sơ.')
+          def clean_profile_text(series):
+              text = series.fillna('').astype(str).str.strip()
+              return text.mask(text.str.lower().isin({'nan','none','null','<na>'}), '')
+          tickers_for_profile = df['Mã chứng khoán'].fillna('').astype(str).str.strip().str.upper()
+          for field in profile_fields:
+              if field not in df.columns: df[field] = ''
+              df[field] = clean_profile_text(df[field])
+          parquet_path = 'data/vietnam_stock_database.parquet'
+          if df[list(profile_fields)].eq('').any().any() and os.path.exists(parquet_path):
+              import pyarrow.parquet as pq
+              schema = pq.read_schema(parquet_path).names
+              columns = ['Mã chứng khoán'] + [c for c in profile_fields if c in schema]
+              if 'Mã chứng khoán' not in schema:
+                  raise RuntimeError(f'Parquet thiếu khóa mã chứng khoán; schema={list(schema)}')
+              profile = pd.read_parquet(parquet_path, columns=columns, engine='pyarrow')
               for field in profile_fields:
-                  profile_values = tickers_for_profile.map(profile[field])
-                  if field not in df.columns:
-                      df[field] = profile_values
-                  else:
-                      blank = df[field].isna() | df[field].astype(str).str.strip().eq('')
-                      df.loc[blank, field] = profile_values.loc[blank]
-              still_missing = [
-                  c for c in profile_fields
-                  if c not in df.columns or df[c].isna().any() or df[c].astype(str).str.strip().eq('').any()
-              ]
-              if still_missing:
-                  raise RuntimeError(f'Không khôi phục đủ hồ sơ doanh nghiệp/ngành từ Parquet: {still_missing}')
-              print(f'🧩 Khôi phục {missing_profile_fields or blank_profile_fields} từ Parquet trước khi đồng bộ Supabase.')
+                  if field not in profile.columns: profile[field] = ''
+                  profile[field] = clean_profile_text(profile[field])
+              profile['Mã chứng khoán'] = profile['Mã chứng khoán'].fillna('').astype(str).str.strip().str.upper()
+              profile = profile[profile['Mã chứng khoán'].ne('')]
+              agg = {field: (field, lambda s: next((x for x in s if str(x).strip()), '')) for field in profile_fields}
+              profile = profile.groupby('Mã chứng khoán', sort=False).agg(**agg)
+              for field in profile_fields:
+                  values = tickers_for_profile.map(profile[field])
+                  blank = df[field].eq('')
+                  df.loc[blank, field] = values.loc[blank].fillna('')
+          blank_ticker = tickers_for_profile.eq('')
+          if blank_ticker.any():
+              raise RuntimeError(f'CSV có {int(blank_ticker.sum())} dòng thiếu mã, không thể đồng bộ hồ sơ.')
+          for field in profile_fields:
+              blank = df[field].eq('')
+              fallback = ('Tên doanh nghiệp cần xác minh · ' + tickers_for_profile if field == 'Tên doanh nghiệp'
+                          else pd.Series('Ngành cần xác minh', index=df.index))
+              df.loc[blank, field] = fallback.loc[blank]
+          unresolved = {field: int(df[field].str.contains('cần xác minh', case=False, na=False).sum()) for field in profile_fields}
+          if any(unresolved.values()):
+              print(f'⚠️ Hồ sơ chưa có trong nguồn được gắn nhãn minh bạch: {unresolved}')
+          print('🧩 Hồ sơ khôi phục theo mã bằng giá trị không rỗng đầu tiên trong Parquet.')
           col_map = {
               'Mã chứng khoán': 'ticker', 'Tên doanh nghiệp': 'company_name', 'Tên ngành': 'sector',
               'Loại báo cáo': 'report_type', 'Loại kỳ': 'period_type', 'Năm': 'year',
