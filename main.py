@@ -157,26 +157,37 @@ def _parse_number(raw: str) -> Decimal | None:
     return -value if negative else value
 
 
-def _unit_multiplier(unit: object, text: str) -> Decimal | None:
+def _unit_multiplier(unit: object, text: str = "") -> Decimal | None:
+    """Return a scale only for an explicit, unambiguous unit declaration."""
     key = _norm(unit)
-    explicit = {
-        "vnd": Decimal(1), "dong": Decimal(1), "dong viet nam": Decimal(1),
-        "thousand vnd": Decimal(1000), "nghin vnd": Decimal(1000), "nghin dong": Decimal(1000),
-        "million vnd": Decimal(1000000), "trieu vnd": Decimal(1000000), "trieu dong": Decimal(1000000),
-        "billion vnd": Decimal(1000000000), "ty vnd": Decimal(1000000000), "ty dong": Decimal(1000000000),
+    aliases = {
+        Decimal(1): {"vnd", "dong", "dong viet nam", "vietnam dong", "don vi dong", "1 vnd"},
+        Decimal(1000): {"thousand vnd", "nghin vnd", "nghin dong", "ngan dong", "ngan vnd", "nghin dong viet nam"},
+        Decimal(1000000): {"million vnd", "trieu vnd", "trieu dong", "trieu dong viet nam"},
+        Decimal(1000000000): {"billion vnd", "ty vnd", "ty dong", "ty dong viet nam"},
     }
-    if key in explicit:
-        return explicit[key]
+    # Explicit metadata must identify a unit exactly. Reject mixed/ambiguous labels.
+    for multiplier, names in aliases.items():
+        if key in names:
+            return multiplier
     page_key = _norm(text)
     found = set()
-    if "trieu dong" in page_key or "trieu vnd" in page_key:
-        found.add(Decimal(1000000))
-    if "nghin dong" in page_key or "nghin vnd" in page_key:
-        found.add(Decimal(1000))
-    if "ty dong" in page_key or "ty vnd" in page_key:
-        found.add(Decimal(1000000000))
-    # Never guess the unit from the size of the number.
+    if re.search(r"\b(?:trieu dong|trieu vnd)\b", page_key): found.add(Decimal(1000000))
+    if re.search(r"\b(?:nghin dong|nghin vnd|ngan dong|ngan vnd)\b", page_key): found.add(Decimal(1000))
+    if re.search(r"\b(?:ty dong|ty vnd)\b", page_key): found.add(Decimal(1000000000))
     return next(iter(found)) if len(found) == 1 else None
+
+
+def _scale_exact_value(value: object, multiplier: Decimal) -> str | None:
+    """Scale a reported number without routing it through binary float."""
+    exact = exact_numeric_text(value)
+    if exact is None:
+        return None
+    try:
+        scaled = Decimal(exact) * multiplier
+    except (InvalidOperation, ValueError):
+        return None
+    return exact_numeric_text(scaled)
 
 
 def _archive_official_pdf(pdf_bytes: bytes, url: str, manifest_rows: list[dict[str, object]] | None = None) -> str:
@@ -1008,7 +1019,7 @@ STANDARD_COLUMNS = [
 DOCUMENT_METADATA_COLUMNS = [
     "Phạm vi báo cáo", "Chế độ kế toán", "Đơn vị tiền tệ", "Đơn vị gốc",
     "Phiên bản BCTC", "Ngày công bố", "Ngày kiểm toán", "Kiểm toán viên",
-    "Ý kiến kiểm toán", "Mã tài liệu", "SHA256 tài liệu", "Link báo cáo gốc",
+    "Ý kiến kiểm toán", "Mã tài liệu", "Mã chỉ tiêu nguồn", "SHA256 tài liệu", "Link báo cáo gốc",
 ]
 
 VN_TO_EN_MAP = {
@@ -2750,6 +2761,11 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
                 if 'Giá trị' not in df.columns or 'Mã chứng khoán' not in df.columns: continue
                 df['Mã chứng khoán'] = df['Mã chứng khoán'].astype(str).str.strip().str.upper()
                 df = df[df['Mã chứng khoán'].isin(target_symbols)]
+                unit_columns = ('unit', 'value_unit', 'currency_unit', 'source_unit', 'unit_name', 'Đơn vị gốc')
+                unit_col = next((c for c in unit_columns if c in df.columns), None)
+                item_code_col = next((c for c in ('item_code', 'source_item_code') if c in df.columns), None)
+                if unit_col is None:
+                    print(f'  ⚠️ [vnfinancialdata/{stmt_key}] Nguồn không khai báo đơn vị; giữ nguyên value, không tự nhân/chia theo số chữ số.')
                 for _, row in df.iterrows():
                     fv = format_value(row['Giá trị'])
                     if fv is None or fv == 0: continue
@@ -2765,7 +2781,10 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
                         'Mã chứng khoán': symbol, 'Tên doanh nghiệp': company_name,
                         'Tên ngành': sector_name, 'Loại báo cáo': stmt_name,
                         'Loại kỳ': 'Năm', 'Năm': year_val, 'Ngày kỳ': f"{year_val}-12-31",
-                        'Chỉ tiêu tiếng Việt': metric_vn, 'Giá trị': fv
+                        'Chỉ tiêu tiếng Việt': metric_vn, 'Giá trị': fv,
+                        '_source_unit': str(row.get(unit_col, '') or '').strip() if unit_col else '',
+                        'Đơn vị gốc': str(row.get(unit_col, '') or '').strip() if unit_col else 'Nguồn không công bố đơn vị; giữ nguyên value',
+                        'Mã chỉ tiêu nguồn': str(row.get(item_code_col, '') or '').strip() if item_code_col else ''
                     })
             except Exception as e:
                 print(f"  ⚠️ Lỗi {stmt_name} {exchange}: {e}")
@@ -2883,6 +2902,12 @@ def _add_source(records, source_name, priority=None):
                 inherited_provider = candidate_text
                 break
         r['_provider'] = inherited_provider or str(provider)
+        unit_value = r.get('_source_unit') or r.get('Đơn vị gốc') or r.get('unit') or r.get('value_unit') or r.get('currency_unit')
+        try:
+            if unit_value is not None and not pd.isna(unit_value) and str(unit_value).strip().lower() not in {'', 'nan', 'none', 'null'}:
+                r['_source_unit'] = str(unit_value).strip()
+        except (TypeError, ValueError):
+            pass
         fetched_value = r.get('_fetched_at')
         try:
             if fetched_value is None or pd.isna(fetched_value) or str(fetched_value).strip().lower() in {"", "nan", "none", "null"}:
@@ -3005,6 +3030,28 @@ def apply_first_principles_cleaning(df):
         return empty
 
     # Tier 2: units, report periods, VAS and Vietnamese labels.
+    # Financial statement values are scaled only when the row carries an explicit
+    # source unit. Never infer a multiplier from trailing zero count or magnitude.
+    if "_source_unit" not in work.columns:
+        work["_source_unit"] = ""
+    if "Đơn vị gốc" not in work.columns:
+        work["Đơn vị gốc"] = ""
+    scaled_count = 0
+    financial_mask = work["Loại báo cáo"].astype(str).str.contains(_BCTC_RE, na=False)
+    for idx in work.index[financial_mask]:
+        unit = str(work.at[idx, "_source_unit"] or work.at[idx, "Đơn vị gốc"] or "").strip()
+        multiplier = _unit_multiplier(unit)
+        if multiplier is None or multiplier == 1:
+            continue
+        scaled_exact = _scale_exact_value(work.at[idx, "_value_exact"], multiplier)
+        if scaled_exact is None:
+            continue
+        work.at[idx, "_value_exact"] = scaled_exact
+        work.at[idx, "Giá trị"] = float(Decimal(scaled_exact))
+        work.at[idx, "Đơn vị gốc"] = f"{unit}; chuẩn hóa x{multiplier} về VND"
+        scaled_count += 1
+    if scaled_count:
+        print(f"  [Tầng 2/5] Chuẩn hóa {scaled_count:,} dòng BCTC theo đơn vị nguồn khai báo rõ.")
     work["Loại báo cáo"] = work["Loại báo cáo"].fillna("").astype(str).str.strip()
     work["Loại kỳ"] = work["Loại kỳ"].fillna("").astype(str).str.strip()
     period_map = {"annual": "Năm", "year": "Năm", "yearly": "Năm",
@@ -3099,7 +3146,15 @@ def apply_first_principles_cleaning(df):
         if source_count > 1:
             center = float(np.median(source_values.values))
             spread = (float(source_values.max()) - float(source_values.min())) / max(abs(center), 1.0)
+        scale_hint = None
+        if source_count > 1 and len(source_values) > 1:
+            vals = [abs(float(x)) for x in source_values.values if math.isfinite(float(x)) and float(x) != 0]
+            if len(vals) > 1:
+                ratio = max(vals) / min(vals)
+                scale_hint = next((factor for factor in (1000, 1_000_000, 1_000_000_000)
+                                   if abs(ratio / factor - 1) <= 0.03), None)
         status = ("Cần đối chiếu: cùng nguồn có số liệu mâu thuẫn" if provider_inconsistent
+                  else f"Cần đối chiếu: nghi lệch thang đo x{scale_hint}; không tự đổi giá trị" if scale_hint
                   else "Cần đối chiếu" if spread > CROSS_SOURCE_RELATIVE_TOLERANCE
                   else "Đã đối chiếu độc lập" if source_count > 1
                   else "Một nguồn độc lập" if source_count == 1
@@ -3644,6 +3699,9 @@ def main():
             f"Từ chối ghi dữ liệu: cột Giá trị có {int(invalid_values.sum())} ô không phải số hữu hạn."
         )
     df_store['Giá trị'] = value_num.astype('float64')
+    # Float64 is convenient for analysis but cannot represent every integer above
+    # 2^53. Store the exact source-derived decimal text alongside the numeric field.
+    df_store['Giá trị gốc chính xác'] = exact_csv_values.astype('string').fillna('')
 
     year_num = pd.to_numeric(df_store['Năm'], errors='coerce')
     if year_num.isna().any():
@@ -3660,7 +3718,7 @@ def main():
             df_store[column] = df_store[column].fillna('').astype(str)
 
     # CSV duy trì dạng số gọn cho người đọc; Parquet lưu số thực để app/analytics dùng trực tiếp.
-    df_csv = df_store.copy()
+    df_csv = df_store.drop(columns=['Giá trị gốc chính xác'], errors='ignore').copy()
     df_csv['Giá trị'] = exact_csv_values
 
     csv_tmp = csv_path + '.tmp'
