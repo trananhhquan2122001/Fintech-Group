@@ -3190,6 +3190,44 @@ def _bounded_ratio(numerator, denominator, *, scale=1.0, abs_limit=None, positiv
     except (TypeError, ValueError, OverflowError):
         return np.nan
 
+def compute_penman_screening_metrics(df):
+    """Penman-inspired annual screen (0-100), never an intrinsic-value estimate."""
+    if df is None or df.empty: return []
+    try:
+        d=df.copy(); d["Giá trị số"]=pd.to_numeric(d["Giá trị"],errors="coerce")
+        d=d[np.isfinite(d["Giá trị số"]) & d["Loại kỳ"].eq("Năm")].copy(); d["Năm"]=pd.to_numeric(d["Năm"],errors="coerce")
+        aliases={"ni":("Lợi nhuận sau thuế TNDN","LNST của công ty mẹ","Lợi nhuận sau thuế thu nhập doanh nghiệp"),"eq":("Vốn chủ sở hữu","Tổng vốn chủ sở hữu gồm cổ đông không kiểm soát"),"assets":("Tổng cộng tài sản","Tổng tài sản"),"rev":("Doanh thu thuần","Doanh thu bán hàng và cung cấp dịch vụ","Tổng doanh thu"),"cfo":("Lưu chuyển tiền thuần từ hoạt động kinh doanh","Lưu chuyển tiền tệ thuần từ hoạt động kinh doanh"),"liab":("Nợ phải trả","Tổng nợ phải trả")}
+        present=set(d["Chỉ tiêu tiếng Việt"].dropna().astype(str)); labs={k:next((x for x in v if x in present),None) for k,v in aliases.items()}
+        p=d.pivot_table(index=["Mã chứng khoán","Năm"],columns="Chỉ tiêu tiếng Việt",values="Giá trị số",aggfunc="last"); out=[]
+        financial={"Ngân hàng","Dịch vụ tài chính & Chứng khoán","Dịch vụ tài chính khác","Bảo hiểm"}
+        for ticker in p.index.get_level_values(0).unique():
+            h=p.loc[ticker].sort_index()
+            if isinstance(h,pd.Series): h=h.to_frame().T
+            for year,row in h.iterrows():
+                def v(k):
+                    try:return float(row[labs[k]]) if labs[k] else float("nan")
+                    except (ValueError,TypeError,KeyError):return float("nan")
+                ni,eq,assets,rev,cfo,liab=(v(k) for k in ("ni","eq","assets","rev","cfo","liab")); f=[]
+                if math.isfinite(ni) and math.isfinite(eq) and eq>0:f.append(("Điểm sinh lời trên vốn",max(0,min(20,ni/eq*100))))
+                if math.isfinite(ni) and math.isfinite(assets) and assets>0:f.append(("Điểm sinh lời trên tài sản",max(0,min(20,ni/assets*200))))
+                if math.isfinite(ni) and math.isfinite(rev) and rev>0:f.append(("Điểm biên lợi nhuận",max(0,min(20,ni/rev*100))))
+                if math.isfinite(cfo) and math.isfinite(ni) and ni>0:f.append(("Điểm chuyển đổi lợi nhuận thành tiền",max(0,min(20,cfo/ni*10))))
+                prev=h.loc[h.index<year]
+                if math.isfinite(rev) and rev>0 and not prev.empty and labs["rev"]:
+                    try: pr=float(prev.iloc[-1][labs["rev"]]); g=rev/pr-1 if pr>0 else float("nan")
+                    except (ValueError,TypeError,KeyError):g=float("nan")
+                    if math.isfinite(g):f.append(("Điểm tăng trưởng doanh thu",max(0,min(20,10+g*50))))
+                try: sector=get_company_profile(ticker)[1]
+                except Exception: sector=""
+                if sector not in financial and math.isfinite(liab) and math.isfinite(eq) and eq>0:f.append(("Điểm kỷ luật đòn bẩy",max(0,min(20,20-liab/eq*10))))
+                if len(f)<3:continue
+                company,sector=get_company_profile(ticker)
+                def emit(label,value):out.append({"Mã chứng khoán":ticker,"Tên doanh nghiệp":company,"Tên ngành":sector,"Loại báo cáo":"Sàng lọc chất lượng Penman","Loại kỳ":"Năm","Năm":int(year),"Ngày kỳ":f"{int(year)}-12-31","Chỉ tiêu tiếng Việt":label,"Giá trị":value})
+                for label,value in f:emit(label,round(value,2))
+                emit("Điểm sàng lọc Penman (0-100; không phải giá trị nội tại)",round(sum(x[1] for x in f)/len(f)*5,2))
+        print(f"  📘 [Penman screen] {len(out):,} dòng; composite cần >=3 yếu tố."); return out
+    except Exception as exc:
+        print(f"  ⚠️ [Penman screen] {type(exc).__name__}: {exc}"); return []
 def compute_derived_valuation_metrics(df):
     """Calculate EPS, BVPS, ROE, ROA, margins, P/E, P/B and market cap.
 
@@ -3525,7 +3563,8 @@ def main():
     # BƯỚC 6.6: tính các chỉ số dẫn xuất; thiếu giá/SLCP đúng kỳ thì không tính P/E/P/B/vốn hóa.
     if not df_clean.empty:
         derived = compute_derived_valuation_metrics(df_clean)
-        if derived:
+                derived.extend(compute_penman_screening_metrics(df_clean))
+                if derived:
             df_der = pd.DataFrame(derived)[STANDARD_COLUMNS]
             df_der["Nguồn dữ liệu"] = SOURCE_REGISTRY["DERIVED"]
             df_der["Nguồn đối chiếu"] = ""
