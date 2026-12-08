@@ -1446,48 +1446,111 @@ def load_120_hose_tickers():
     return {ticker: "HOSE" for ticker in HOSE_TICKERS_120}
 
 
+# Industry taxonomy is intentionally separate from exchange codes. The CSV can
+# override a ticker's primary peer group and quality profile without code edits.
+INDUSTRY_GROUP_TICKERS = {
+    "Ngân hàng": "ACB BID CTG EIB HDB LPB MBB MSB NAB OCB SHB SSB STB TCB TPB VCB VIB VPB",
+    "Chứng khoán": "AGR BSI CTS DSE FTS HCM SSI TCX VCI VCK VIX VND VPX",
+    "Tài chính khác": "EVF",
+    "Bảo hiểm": "BMI BVH",
+    "Bất động sản & Khu công nghiệp": "BCM DIG DXG HDC HDG IJC KBC KDH NLG NVL PDR SIP SJS SZC TAL TCH TDC VHM VPI VRE",
+    "Xây dựng, hạ tầng & tư vấn kỹ thuật": "CII CTD CTI HHV PC1 TV2 VCG",
+    "Điện & tiện ích điện": "NT2 POW REE SBA SJD TMP TTA VSH",
+    "Nước & môi trường": "BWE TDM",
+    "Dầu khí": "BSR GAS PLX PVD",
+    "Vận tải, cảng & logistics": "GMD HVN PVT VJC VSC VTP",
+    "Công nghệ & hạ tầng số": "CMG CTR FPT",
+    "Bán lẻ & phân phối": "DGW FRT MWG PET",
+    "Hàng tiêu dùng & thực phẩm": "KDC MCH MSN SAB VNM",
+    "Nông nghiệp, thủy sản & cao su": "ANV BAF DBC DPR GVR HAG LSS PAN PHR SBT VHC",
+    "Vật liệu xây dựng & hóa chất": "BFC BMP DCM DGC DHC DPM HPG HSG HT1 NKG VGC",
+    "Dệt may": "TCM",
+    "Thiết bị điện": "GEE",
+    "Tập đoàn đa ngành": "GEX VIC",
+    "Du lịch, khách sạn & nghỉ dưỡng": "VPL",
+}
+QUALITY_PROFILE_BY_GROUP = {
+    "Ngân hàng": "financial", "Chứng khoán": "financial", "Tài chính khác": "financial",
+    "Bảo hiểm": "financial", "Bất động sản & Khu công nghiệp": "project",
+    "Xây dựng, hạ tầng & tư vấn kỹ thuật": "construction", "Điện & tiện ích điện": "utility",
+    "Nước & môi trường": "utility", "Dầu khí": "energy", "Vận tải, cảng & logistics": "transport",
+    "Công nghệ & hạ tầng số": "technology", "Bán lẻ & phân phối": "consumer",
+    "Hàng tiêu dùng & thực phẩm": "consumer", "Nông nghiệp, thủy sản & cao su": "agriculture",
+    "Vật liệu xây dựng & hóa chất": "manufacturing", "Dệt may": "manufacturing",
+    "Thiết bị điện": "manufacturing", "Tập đoàn đa ngành": "conglomerate",
+    "Du lịch, khách sạn & nghỉ dưỡng": "hospitality",
+}
+INDUSTRY_TAXONOMY_PATH = os.environ.get("FINEX_INDUSTRY_TAXONOMY", "config/industry_taxonomy.csv")
+
+def _load_industry_taxonomy():
+    taxonomy = {}
+    for group, raw_tickers in INDUSTRY_GROUP_TICKERS.items():
+        profile = QUALITY_PROFILE_BY_GROUP[group]
+        for ticker in raw_tickers.split():
+            if ticker in taxonomy:
+                raise RuntimeError(f"Mã ngành bị gán trùng: {ticker}")
+            taxonomy[ticker] = {"industry_group": group, "quality_profile": profile}
+    if set(taxonomy) != HOSE_TICKER_SET:
+        raise RuntimeError(
+            f"Taxonomy phải phủ đúng 120 mã; thiếu={sorted(HOSE_TICKER_SET-set(taxonomy))}; "
+            f"thừa={sorted(set(taxonomy)-HOSE_TICKER_SET)}"
+        )
+    if os.path.isfile(INDUSTRY_TAXONOMY_PATH):
+        override = pd.read_csv(INDUSTRY_TAXONOMY_PATH, dtype=str, keep_default_na=False)
+        required = {"ticker", "industry_group", "quality_profile"}
+        if not required.issubset(override.columns):
+            raise RuntimeError(f"Taxonomy CSV thiếu cột: {sorted(required-set(override.columns))}")
+        override["ticker"] = override["ticker"].str.strip().str.upper()
+        if override["ticker"].duplicated().any():
+            dupes = override.loc[override["ticker"].duplicated(False), "ticker"].unique().tolist()
+            raise RuntimeError(f"Taxonomy CSV có mã trùng: {dupes}")
+        unknown = sorted(set(override["ticker"]) - HOSE_TICKER_SET)
+        if unknown:
+            raise RuntimeError(f"Taxonomy CSV có mã ngoài universe HOSE: {unknown}")
+        for row in override.to_dict("records"):
+            ticker = row["ticker"]
+            group = row["industry_group"].strip()
+            profile = row["quality_profile"].strip().lower()
+            if not group or profile not in {"financial", "project", "construction", "utility", "energy", "transport", "technology", "consumer", "agriculture", "manufacturing", "conglomerate", "hospitality"}:
+                raise RuntimeError(f"Taxonomy không hợp lệ cho {ticker}: group={group!r}, profile={profile!r}")
+            taxonomy[ticker] = {"industry_group": group, "quality_profile": profile}
+    return taxonomy
+
+INDUSTRY_TAXONOMY = _load_industry_taxonomy()
+FINANCIAL_QUALITY_PROFILES = frozenset({"financial"})
+# Configure which accounting-quality dimensions apply to each peer profile.
+# These are screening rules, not intrinsic-value formulas or universal cutoffs.
+INDUSTRY_SCREEN_RULES = {
+    "financial": frozenset({"roe", "roa", "income_growth", "revenue_growth"}),
+    "project": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
+    "construction": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
+    "utility": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
+    "energy": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
+    "transport": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
+    "technology": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
+    "consumer": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
+    "agriculture": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
+    "manufacturing": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
+    "conglomerate": frozenset({"roe", "roa", "cfo_conversion", "leverage"}),
+    "hospitality": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
+}
+
+@lru_cache(maxsize=240)
+def get_industry_profile(symbol):
+    symbol = str(symbol or "").strip().upper()
+    return INDUSTRY_TAXONOMY.get(symbol, {"industry_group": "Khác · cần xác minh", "quality_profile": "conglomerate"})
+
 def get_company_profile(symbol):
     symbol = str(symbol or "").strip().upper()
     if symbol not in HOSE_TICKER_SET:
-        return symbol or "N/A", "Khác"
-    tech_list = ["FPT", "CMG", "CTR"]
-    bank_list = ["ACB", "BID", "CTG", "EIB", "HDB", "LPB", "MBB", "MSB", "NAB", "OCB", "SSB", "SHB", "STB", "TCB", "TPB", "VCB", "VIB", "VPB"]
-    securities_list = ["AGR", "BSI", "CTS", "DSE", "FTS", "HCM", "SSI", "VCI", "VCK", "VIX", "VND", "TCX", "VPX"]
-    insurance_list = ["BMI", "BVH"]
-    realestate_list = ["BCM", "DIG", "DXG", "HDC", "HDG", "IJC", "KBC", "KDH", "NLG", "NVL", "PDR", "SIP", "SJS", "SZC", "TAL", "TCH", "TDC", "VHM", "VIC", "VPI", "VPL", "VRE"]
-    construction_list = ["CII", "CTD", "CTI", "HHV", "PC1", "VCG"]
-    retail_list = ["DGW", "FRT", "MWG", "PET"]
-    energy_list = ["BSR", "GAS", "NT2", "PLX", "POW", "PVD", "PVT", "REE", "SBA", "SJD", "TTA", "TV2", "TMP", "VSH", "BWE", "TDM"]
-    materials_list = ["BFC", "BMP", "DGC", "DHC", "DCM", "DPM", "DPR", "GVR", "HPG", "HSG", "HT1", "NKG", "PHR", "TCM", "VGC"]
-    food_agri_list = ["ANV", "BAF", "DBC", "HAG", "KDC", "LSS", "MCH", "MSN", "PAN", "SAB", "SBT", "VHC", "VNM"]
-    transport_list = ["GMD", "HVN", "VJC", "VSC", "VTP"]
-    industrial_list = ["GEE", "GEX"]
-
-    if symbol in tech_list: sector = "Công nghệ thông tin & Hạ tầng số"
-    elif symbol in bank_list: sector = "Ngân hàng"
-    elif symbol in securities_list: sector = "Dịch vụ tài chính & Chứng khoán"
-    elif symbol in insurance_list: sector = "Bảo hiểm"
-    elif symbol == "EVF": sector = "Dịch vụ tài chính khác"
-    elif symbol in realestate_list: sector = "Bất động sản & Khu công nghiệp"
-    elif symbol in construction_list: sector = "Xây dựng & Hạ tầng"
-    elif symbol in retail_list: sector = "Bán lẻ & Phân phối"
-    elif symbol in energy_list: sector = "Năng lượng & Tiện ích"
-    elif symbol in materials_list: sector = "Vật liệu & Hóa chất"
-    elif symbol in food_agri_list: sector = "Nông nghiệp & Thực phẩm"
-    elif symbol in transport_list: sector = "Vận tải & Logistics"
-    elif symbol in industrial_list: sector = "Công nghiệp đa ngành"
-    else: sector = "Công nghiệp khác · cần xác minh"
-
+        return symbol or "N/A", "Chỉ số thị trường" if symbol == "VN-INDEX" else "Khác"
     company_names = {
-        "ACB": "Ngân hàng TMCP Á Châu",
-        "DHC": "CTCP Đông Hải Bến Tre",
+        "ACB": "Ngân hàng TMCP Á Châu", "DHC": "CTCP Đông Hải Bến Tre",
         "DPR": "CTCP Cao su Đồng Phú",
         "TCM": "CTCP Dệt may - Đầu tư - Thương mại Thành Công",
         "TV2": "CTCP Tư vấn Xây dựng Điện 2",
     }
-    # Giữ danh bạ tên doanh nghiệp khớp tuyệt đối với universe 120 mã.
-    company_names = {ticker: name for ticker, name in company_names.items() if ticker in HOSE_TICKER_SET}
-    return company_names.get(symbol, f"Tên doanh nghiệp cần xác minh · {symbol}"), sector
+    return company_names.get(symbol, f"Tên doanh nghiệp cần xác minh · {symbol}"), get_industry_profile(symbol)["industry_group"]
 
 # ==========================================
 # 4. TRANSLATION MAP (GIỮ NGUYÊN 100% + BỔ SUNG ~170 KEY)
@@ -3246,43 +3309,146 @@ def _bounded_ratio(numerator, denominator, *, scale=1.0, abs_limit=None, positiv
         return np.nan
 
 def compute_penman_screening_metrics(df):
-    """Penman-inspired annual screen (0-100), never an intrinsic-value estimate."""
-    if df is None or df.empty: return []
+    """Industry-aware annual quality screen; never a Graham/Penman valuation formula.
+
+    Keeps actual fiscal-period dates and never blends different reporting dates.
+    Financial firms do not receive generic operating-cash or debt/equity factors.
+    """
+    if df is None or df.empty:
+        return []
     try:
-        d=df.copy(); d["Giá trị số"]=pd.to_numeric(d["Giá trị"],errors="coerce")
-        d=d[np.isfinite(d["Giá trị số"]) & d["Loại kỳ"].eq("Năm")].copy(); d["Năm"]=pd.to_numeric(d["Năm"],errors="coerce")
-        aliases={"ni":("Lợi nhuận sau thuế TNDN","LNST của công ty mẹ","Lợi nhuận sau thuế thu nhập doanh nghiệp"),"eq":("Vốn chủ sở hữu","Tổng vốn chủ sở hữu gồm cổ đông không kiểm soát"),"assets":("Tổng cộng tài sản","Tổng tài sản"),"rev":("Doanh thu thuần","Doanh thu bán hàng và cung cấp dịch vụ","Tổng doanh thu"),"cfo":("Lưu chuyển tiền thuần từ hoạt động kinh doanh","Lưu chuyển tiền tệ thuần từ hoạt động kinh doanh"),"liab":("Nợ phải trả","Tổng nợ phải trả")}
-        present=set(d["Chỉ tiêu tiếng Việt"].dropna().astype(str)); labs={k:next((x for x in v if x in present),None) for k,v in aliases.items()}
-        p=d.pivot_table(index=["Mã chứng khoán","Năm"],columns="Chỉ tiêu tiếng Việt",values="Giá trị số",aggfunc="last"); out=[]
-        financial={"Ngân hàng","Dịch vụ tài chính & Chứng khoán","Dịch vụ tài chính khác","Bảo hiểm"}
-        for ticker in p.index.get_level_values(0).unique():
-            h=p.loc[ticker].sort_index()
-            if isinstance(h,pd.Series): h=h.to_frame().T
-            for year,row in h.iterrows():
-                def v(k):
-                    try:return float(row[labs[k]]) if labs[k] else float("nan")
-                    except (ValueError,TypeError,KeyError):return float("nan")
-                ni,eq,assets,rev,cfo,liab=(v(k) for k in ("ni","eq","assets","rev","cfo","liab")); f=[]
-                if math.isfinite(ni) and math.isfinite(eq) and eq>0:f.append(("Điểm sinh lời trên vốn",max(0,min(20,ni/eq*100))))
-                if math.isfinite(ni) and math.isfinite(assets) and assets>0:f.append(("Điểm sinh lời trên tài sản",max(0,min(20,ni/assets*200))))
-                if math.isfinite(ni) and math.isfinite(rev) and rev>0:f.append(("Điểm biên lợi nhuận",max(0,min(20,ni/rev*100))))
-                if math.isfinite(cfo) and math.isfinite(ni) and ni>0:f.append(("Điểm chuyển đổi lợi nhuận thành tiền",max(0,min(20,cfo/ni*10))))
-                prev=h.loc[h.index<year]
-                if math.isfinite(rev) and rev>0 and not prev.empty and labs["rev"]:
-                    try: pr=float(prev.iloc[-1][labs["rev"]]); g=rev/pr-1 if pr>0 else float("nan")
-                    except (ValueError,TypeError,KeyError):g=float("nan")
-                    if math.isfinite(g):f.append(("Điểm tăng trưởng doanh thu",max(0,min(20,10+g*50))))
-                try: sector=get_company_profile(ticker)[1]
-                except Exception: sector=""
-                if sector not in financial and math.isfinite(liab) and math.isfinite(eq) and eq>0:f.append(("Điểm kỷ luật đòn bẩy",max(0,min(20,20-liab/eq*10))))
-                if len(f)<3:continue
-                company,sector=get_company_profile(ticker)
-                def emit(label,value):out.append({"Mã chứng khoán":ticker,"Tên doanh nghiệp":company,"Tên ngành":sector,"Loại báo cáo":"Sàng lọc chất lượng Penman","Loại kỳ":"Năm","Năm":int(year),"Ngày kỳ":f"{int(year)}-12-31","Chỉ tiêu tiếng Việt":label,"Giá trị":value})
-                for label,value in f:emit(label,round(value,2))
-                emit("Điểm sàng lọc Penman (0-100; không phải giá trị nội tại)",round(sum(x[1] for x in f)/len(f)*5,2))
-        print(f"  📘 [Penman screen] {len(out):,} dòng; composite cần >=3 yếu tố."); return out
+        d = df.copy()
+        required = {"Giá trị", "Chỉ tiêu tiếng Việt", "Loại kỳ", "Mã chứng khoán", "Ngày kỳ", "Năm"}
+        if not required.issubset(d.columns):
+            return []
+        d["Giá trị số"] = pd.to_numeric(d["Giá trị"], errors="coerce")
+        d["Ngày kỳ"] = d["Ngày kỳ"].astype(str).str.strip()
+        d["Năm"] = pd.to_numeric(d["Năm"], errors="coerce")
+        d = d[d["Loại kỳ"].eq("Năm") & np.isfinite(d["Giá trị số"]) & d["Năm"].notna()].copy()
+        if d.empty:
+            return []
+        aliases = {
+            "ni": ("Lợi nhuận sau thuế của chủ sở hữu, tập đoàn", "Lãi/(lỗ) thuần sau thuế", "Lợi nhuận sau thuế TNDN", "LNST của công ty mẹ", "Lợi nhuận sau thuế thu nhập doanh nghiệp", "Lợi nhuận sau thuế"),
+            "eq": ("Vốn chủ sở hữu", "Tổng vốn chủ sở hữu gồm cổ đông không kiểm soát"),
+            "assets": ("Tổng cộng tài sản", "Tổng tài sản"),
+            "rev": ("Doanh thu thuần", "Doanh số thuần", "Doanh thu bán hàng và cung cấp dịch vụ", "Tổng doanh thu"),
+            "cfo": ("Lưu chuyển tiền thuần từ các hoạt động sản xuất kinh doanh", "Lưu chuyển tiền thuần từ hoạt động kinh doanh", "Lưu chuyển tiền thuần từ hoạt động kinh doanh trước thuế thu nhập DN"),
+            "liab": ("Nợ phải trả", "Tổng nợ phải trả"),
+        }
+        present = set(d["Chỉ tiêu tiếng Việt"].dropna().astype(str))
+        labels = {key: next((name for name in candidates if name in present), None) for key, candidates in aliases.items()}
+        p = d.pivot_table(index=["Mã chứng khoán", "Năm", "Ngày kỳ"], columns="Chỉ tiêu tiếng Việt", values="Giá trị số", aggfunc="first")
+        output = []
+        as_of = pd.Timestamp.now().normalize()
+        for (ticker, year, fiscal_date), row in p.iterrows():
+            date = pd.to_datetime(fiscal_date, errors="coerce")
+            if pd.isna(date) or date > as_of or date.year != int(year):
+                continue
+            def val(key):
+                label = labels.get(key)
+                try:
+                    value = float(row[label]) if label else float("nan")
+                    return value if math.isfinite(value) else float("nan")
+                except (TypeError, ValueError, KeyError):
+                    return float("nan")
+            ni, equity, assets, revenue, cfo, liabilities = (val(k) for k in ("ni", "eq", "assets", "rev", "cfo", "liab"))
+            profile = get_industry_profile(ticker)
+            quality_profile = profile["quality_profile"]
+            rules = INDUSTRY_SCREEN_RULES.get(quality_profile, INDUSTRY_SCREEN_RULES["conglomerate"])
+            factors = []
+            if "roe" in rules and math.isfinite(ni) and math.isfinite(equity) and equity > 0:
+                factors.append(("Sinh lời trên vốn chủ", max(0, min(20, ni / equity * 100))))
+            if "roa" in rules and math.isfinite(ni) and math.isfinite(assets) and assets > 0:
+                factors.append(("Sinh lời trên tài sản", max(0, min(20, ni / assets * 200))))
+            if "net_margin" in rules and math.isfinite(ni) and math.isfinite(revenue) and revenue > 0:
+                factors.append(("Biên lợi nhuận ròng", max(0, min(20, ni / revenue * 100))))
+            if "cfo_conversion" in rules and math.isfinite(ni) and ni > 0 and math.isfinite(cfo):
+                factors.append(("Mức xác nhận lợi nhuận bằng CFO", max(0, min(20, cfo / ni * 10))))
+            # Compare revenue only to the nearest prior fiscal period with the same
+            # fiscal year-end month; otherwise growth is unavailable, not guessed.
+            prior = p.loc[(p.index.get_level_values(0) == ticker) &
+                          (p.index.get_level_values(1) == int(year) - 1)]
+            prior_revenue = float("nan")
+            if not prior.empty and labels["rev"]:
+                prior_dates = pd.to_datetime(prior.index.get_level_values(2), errors="coerce")
+                candidates = [(abs(int(x.month) - int(date.month)), x, i) for i, x in enumerate(prior_dates) if not pd.isna(x)]
+                same_month = [entry for entry in candidates if entry[0] == 0]
+                if same_month:
+                    prior_revenue = float(prior.iloc[same_month[-1][2]][labels["rev"]])
+            if "revenue_growth" in rules and math.isfinite(revenue) and revenue > 0 and math.isfinite(prior_revenue) and prior_revenue > 0:
+                growth = revenue / prior_revenue - 1
+                factors.append(("Tăng trưởng doanh thu cùng tháng năm tài chính", max(0, min(20, 10 + growth * 50))))
+            if "income_growth" in rules and labels["ni"]:
+                prior_income = float("nan")
+                if not prior.empty:
+                    prior_dates = pd.to_datetime(prior.index.get_level_values(2), errors="coerce")
+                    matches = [i for i, x in enumerate(prior_dates) if not pd.isna(x) and x.month == date.month]
+                    if matches:
+                        try: prior_income = float(prior.iloc[matches[-1]][labels["ni"]])
+                        except (TypeError, ValueError, KeyError): pass
+                if math.isfinite(ni) and ni > 0 and math.isfinite(prior_income) and prior_income > 0:
+                    factors.append(("Tăng trưởng lợi nhuận cùng tháng năm tài chính", max(0, min(20, 10 + (ni / prior_income - 1) * 50))))
+            if "leverage" in rules and math.isfinite(liabilities) and math.isfinite(equity) and equity > 0:
+                factors.append(("Rủi ro đòn bẩy (sàng lọc)", max(0, min(20, 20 - liabilities / equity * 10))))
+            if len(factors) < 3:
+                continue
+            company, group = get_company_profile(ticker)
+            total = round(sum(value for _, value in factors) / len(factors) * 5, 2)
+            def emit(label, value):
+                output.append({"Mã chứng khoán": ticker, "Tên doanh nghiệp": company, "Tên ngành": group,
+                  "Loại báo cáo": "Sàng lọc chất lượng theo ngành", "Loại kỳ": "Năm", "Năm": int(year),
+                  "Ngày kỳ": date.strftime("%Y-%m-%d"), "Chỉ tiêu tiếng Việt": label, "Giá trị": value})
+            for label, value in factors:
+                emit(label, round(value, 2))
+            emit("Điểm sàng lọc nội bộ (0-100; không phải công thức sách/giá trị nội tại)", total)
+        print(f"  📚 [Graham-Dodd/Penman] {len(output):,} chỉ số sàng lọc; dùng ngày FY thật, quy tắc loại trừ theo ngành.")
+        return output
     except Exception as exc:
-        print(f"  ⚠️ [Penman screen] {type(exc).__name__}: {exc}"); return []
+        print(f"  ⚠️ [Industry screening] {type(exc).__name__}: {exc}")
+        return []
+
+
+def flag_quality_of_earnings(df):
+    """Flag weak cash backing and working-capital build-up; never alter source values."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    if "Trạng thái kiểm tra" not in out.columns:
+        out["Trạng thái kiểm tra"] = ""
+    required = {"Mã chứng khoán", "Loại kỳ", "Năm", "Ngày kỳ", "Chỉ tiêu tiếng Việt", "Giá trị"}
+    if not required.issubset(out.columns):
+        return out
+    annual = out[out["Loại kỳ"].eq("Năm") & out["Loại báo cáo"].astype(str).str.contains("Báo cáo", na=False)].copy()
+    annual["_v"] = pd.to_numeric(annual["Giá trị"], errors="coerce")
+    label = annual["Chỉ tiêu tiếng Việt"].fillna("").astype(str)
+    profit_names = {"Lợi nhuận sau thuế TNDN", "Lãi/(lỗ) thuần sau thuế", "Lợi nhuận sau thuế thu nhập doanh nghiệp", "Lợi nhuận sau thuế", "Lợi nhuận sau thuế của chủ sở hữu, tập đoàn", "Lợi nhuận của Cổ đông của Công ty mẹ"}
+    cfo_names = {"Lưu chuyển tiền thuần từ hoạt động kinh doanh", "Lưu chuyển tiền thuần từ các hoạt động sản xuất kinh doanh", "Lưu chuyển tiền thuần từ hoạt động kinh doanh trước thuế thu nhập DN"}
+    if annual.empty:
+        return out
+    grouped = annual.groupby(["Mã chứng khoán", "Năm", "Ngày kỳ"], sort=False)
+    positive_earnings_negative_cfo = {}
+    for key, group in grouped:
+        ticker = str(key[0]).strip().upper()
+        if get_industry_profile(ticker)["quality_profile"] == "financial":
+            continue
+        names = group["Chỉ tiêu tiếng Việt"].fillna("").astype(str)
+        ni = pd.to_numeric(group.loc[names.isin(profit_names), "_v"], errors="coerce").dropna()
+        cfo = pd.to_numeric(group.loc[names.isin(cfo_names), "_v"], errors="coerce").dropna()
+        if ni.empty or cfo.empty:
+            continue
+        earnings, operating_cash = float(ni.iloc[0]), float(cfo.iloc[0])
+        if earnings > 0 and operating_cash < 0:
+            positive_earnings_negative_cfo[key] = (earnings, operating_cash)
+    for key, (earnings, operating_cash) in positive_earnings_negative_cfo.items():
+        mask = (out["Mã chứng khoán"].astype(str).str.upper().eq(str(key[0]).upper()) &
+                out["Năm"].astype(str).eq(str(key[1])) & out["Ngày kỳ"].astype(str).eq(str(key[2])))
+        note = "Lợi nhuận dương nhưng CFO âm; rà dồn tích, khoản phải thu, tồn kho và vốn lưu động"
+        out.loc[mask, "Trạng thái kiểm tra"] = out.loc[mask, "Trạng thái kiểm tra"].map(lambda x: _append_note(x, note))
+    flagged = len(positive_earnings_negative_cfo)
+    if flagged:
+        print(f"  🔎 [Chất lượng lợi nhuận] {flagged:,} kỳ lợi nhuận dương nhưng CFO âm; gắn cờ, không xóa/sửa số.")
+    return out.drop(columns=["_v"], errors="ignore")
+
 def compute_derived_valuation_metrics(df):
     """Calculate EPS, BVPS, ROE, ROA, margins, P/E, P/B and market cap.
 
@@ -3437,6 +3603,7 @@ def main():
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
+    print(f"  🏷️ Taxonomy ngành: {len(INDUSTRY_TAXONOMY)}/120 mã | override={INDUSTRY_TAXONOMY_PATH if os.path.isfile(INDUSTRY_TAXONOMY_PATH) else 'built-in'}")
     print("  📡 6 nguồn: " + " | ".join(UPSTREAM_SOURCES))
     print("  🧹 5 tầng: cấu trúc | chuẩn hóa | hợp lệ/độ mới | đối chiếu | provenance/lưu trữ")
 
@@ -3614,6 +3781,10 @@ def main():
         if stale_derived.any():
             print(f"  🧹 [Audit] Loại {int(stale_derived.sum()):,} chỉ số FINEX cũ để tính lại theo đúng kỳ.")
             df_clean = df_clean.loc[~stale_derived].copy()
+        stale_screen = df_clean["Loại báo cáo"].eq("Sàng lọc chất lượng Penman")
+        if stale_screen.any():
+            print(f"  🧹 [Audit] Loại {int(stale_screen.sum()):,} điểm sàng lọc cũ để tính lại theo ngày năm tài chính thật.")
+            df_clean = df_clean.loc[~stale_screen].copy()
 
     # BƯỚC 6.6: tính các chỉ số dẫn xuất; thiếu giá/SLCP đúng kỳ thì không tính P/E/P/B/vốn hóa.
     if not df_clean.empty:
@@ -3647,6 +3818,7 @@ def main():
         df_clean = reconcile_with_official_filings(df_clean)
         # Chỉ gắn cờ EPS lệch mạnh so với LNST/số cổ phiếu cùng kỳ; không ghi đè số nguồn.
         df_clean = flag_eps_unit_mismatches(df_clean)
+        df_clean = flag_quality_of_earnings(df_clean)
         unique_key = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
         duplicate_rows = int(df_clean.duplicated(subset=unique_key, keep=False).sum())
         if duplicate_rows:
