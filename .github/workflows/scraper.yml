@@ -792,7 +792,7 @@ jobs:
               ['Tên doanh nghiệp', 'Tên ngành', 'Số nguồn đối chiếu'],
               ['Phạm vi báo cáo', 'Chế độ kế toán', 'Đơn vị tiền tệ', 'Đơn vị gốc',
                'Phiên bản BCTC', 'Ngày công bố', 'Ngày kiểm toán', 'Kiểm toán viên',
-               'Ý kiến kiểm toán', 'Mã tài liệu', 'SHA256 tài liệu', 'Link báo cáo gốc'],
+               'Ý kiến kiểm toán', 'Mã tài liệu', 'Mã chỉ tiêu nguồn', 'SHA256 tài liệu', 'Link báo cáo gốc'],
               ['Nhãn nguồn nguyên bản', 'Mã chỉ tiêu nguồn', 'Kỳ nguồn',
                'Nhà cung cấp ghi nhận', 'URL nguồn', 'Mức độ tin cậy'],
           ]
