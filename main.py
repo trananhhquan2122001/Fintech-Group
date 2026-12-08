@@ -3563,8 +3563,8 @@ def main():
     # BƯỚC 6.6: tính các chỉ số dẫn xuất; thiếu giá/SLCP đúng kỳ thì không tính P/E/P/B/vốn hóa.
     if not df_clean.empty:
         derived = compute_derived_valuation_metrics(df_clean)
-                derived.extend(compute_penman_screening_metrics(df_clean))
-                if derived:
+        derived.extend(compute_penman_screening_metrics(df_clean))
+        if derived:
             df_der = pd.DataFrame(derived)[STANDARD_COLUMNS]
             df_der["Nguồn dữ liệu"] = SOURCE_REGISTRY["DERIVED"]
             df_der["Nguồn đối chiếu"] = ""
