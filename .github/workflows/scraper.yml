@@ -1009,7 +1009,13 @@ jobs:
               'Số nguồn đối chiếu': 'source_count',
           }
           store_provenance = os.environ.get('SUPABASE_STORE_PROVENANCE', 'false').strip().lower() in ('1','true','yes','y')
-          selected_columns = list(col_map)
+          # Keep deterministic duplicate-resolution metadata even when provenance
+          # columns are not being written to the database.
+          source_count = df['Số nguồn đối chiếu'] if 'Số nguồn đối chiếu' in df.columns else pd.Series(0, index=df.index)
+          df['_sync_source_count'] = pd.to_numeric(source_count, errors='coerce').fillna(0)
+          fetched = df['Thời điểm cào UTC'] if 'Thời điểm cào UTC' in df.columns else pd.Series('', index=df.index)
+          df['_sync_fetched_at'] = fetched.fillna('').astype(str).str.strip()
+          selected_columns = list(col_map) + ['_sync_source_count', '_sync_fetched_at']
           if store_provenance:
               missing_provenance = [column for column in provenance_map if column not in df.columns]
               if missing_provenance:
@@ -1026,9 +1032,62 @@ jobs:
               if col in df.columns:
                   df[col] = df[col].astype(str).replace(['nan', 'NaN', 'None', ''], None)
 
+          # Supabase/Postgres rejects a single INSERT batch when its ON CONFLICT
+          # key appears more than once. Validate and deduplicate the complete
+          # upload frame before batching, so a collision cannot surface after
+          # hundreds of thousands of rows have already been sent.
+          UPSERT_KEYS = ['ticker', 'report_type', 'period_type', 'report_date', 'item_vn']
+          for column in UPSERT_KEYS:
+              df[column] = (df[column].astype('string').str.strip()
+                            .str.replace(r'\s+', ' ', regex=True))
+              missing_key = df[column].str.casefold().isin({'', 'nan', 'none', 'null', '<na>'})
+              df.loc[missing_key, column] = pd.NA
+          invalid_key = df[UPSERT_KEYS].isna().any(axis=1)
+          if invalid_key.any():
+              samples = df.loc[invalid_key, UPSERT_KEYS].head(5).to_dict('records')
+              raise RuntimeError(
+                  f'Không thể upsert {int(invalid_key.sum()):,} dòng thiếu một phần khóa {UPSERT_KEYS}; mẫu={samples}'
+              )
+
+          duplicates = df.duplicated(UPSERT_KEYS, keep=False)
+          duplicate_rows = int(duplicates.sum())
+          conflicting_keys = 0
+          if duplicate_rows:
+              dup = df.loc[duplicates].copy()
+              value_counts = dup.groupby(UPSERT_KEYS, dropna=False, sort=False)['value'].nunique(dropna=False)
+              conflicting_keys = int((value_counts > 1).sum())
+              # Keep the row backed by the most independent sources; break ties
+              # with the newest collection timestamp; stable order is final tie-break.
+              df['_sync_duplicate_conflict'] = False
+              if conflicting_keys:
+                  conflict_index = pd.MultiIndex.from_frame(value_counts[value_counts > 1].index.to_frame(index=False))
+                  row_index = pd.MultiIndex.from_frame(df[UPSERT_KEYS])
+                  df.loc[row_index.isin(conflict_index), '_sync_duplicate_conflict'] = True
+              df = df.sort_values(
+                  UPSERT_KEYS + ['_sync_source_count', '_sync_fetched_at'],
+                  ascending=[True] * len(UPSERT_KEYS) + [False, False],
+                  kind='stable', na_position='last'
+              )
+              df = df.drop_duplicates(UPSERT_KEYS, keep='first').copy()
+              resolved_conflicts = int(df['_sync_duplicate_conflict'].sum())
+              if resolved_conflicts:
+                  note = 'Trùng khóa upsert có giá trị khác; chọn bản ghi có nhiều nguồn đối chiếu nhất, rồi đến lần cào mới nhất'
+                  for audit_column in ('quality_status', 'source_crosscheck'):
+                      if audit_column in df.columns:
+                          current = df[audit_column].fillna('').astype(str).str.strip()
+                          df[audit_column] = current.where(current.eq(''), current + '; ') + note
+                  audit_sample = df.loc[df['_sync_duplicate_conflict'], UPSERT_KEYS + ['value', '_sync_source_count', '_sync_fetched_at']].head(5)
+                  print(f'⚠️ Đã phân giải {resolved_conflicts:,} khóa có giá trị khác nhau; mẫu được chọn: {audit_sample.to_dict("records")}')
+              print(f'🧹 Khử {duplicate_rows:,} dòng trùng khóa ({conflicting_keys:,} khóa có giá trị khác); còn {len(df):,} khóa duy nhất.')
+              df = df.drop(columns=['_sync_duplicate_conflict'], errors='ignore')
+
+          df = df.drop(columns=['_sync_source_count', '_sync_fetched_at'], errors='ignore')
+          # Final invariant: one row per exact PostgreSQL conflict key.
+          if df.duplicated(UPSERT_KEYS, keep=False).any():
+              raise RuntimeError('Còn khóa ON CONFLICT trùng sau bước khử trùng; dừng trước khi gửi batch.')
           records = df.to_dict('records')
           total = len(records)
-          print(f'📦 Chuẩn bị upsert {total:,} bản ghi...')
+          print(f'📦 Chuẩn bị upsert {total:,} bản ghi với {len(UPSERT_KEYS)} trường khóa duy nhất...')
 
           NET_KEYS = ('connectionterminated', 'connection', 'timeout', 'timed out', 'goaway',
                       'go away', 'server disconnected', 'protocolerror', 'eof', 'closed')
