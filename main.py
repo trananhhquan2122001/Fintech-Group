@@ -1,9 +1,9 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v25.6 (120 HOSE + DROP MISSING-VALUE ROWS)
+FINEX VN STOCK DATABASE CRAWLER - v25.7 (120 HOSE + DROP EMPTY/ZERO BCTC ROWS)
 ================================================================================
-Changelog v25.6:
-  ✅ Loại ô trống/dấu gạch/giá trị không phải số ngay khi nhận dữ liệu và trước khi xuất.
-  ✅ Không xóa số 0 được nguồn báo cáo; không tự biến giá trị thiếu thành 0.
+Changelog v25.7:
+  ✅ Bỏ dòng BCTC giá trị 0 theo yêu cầu hiển thị; lọc ngay lúc cào và ở cổng làm sạch cuối.
+  ✅ Loại ô trống/dấu gạch/giá trị không phải số; không tự biến giá trị thiếu thành 0.
 Changelog v25.5:
   ✅ Bỏ bản ghi thiếu mã/kỳ/ngày/chỉ tiêu/giá trị trước khi xuất; không biến ô trống hoặc dấu gạch thành 0.
   ✅ Cột Nguồn đối chiếu không còn để rỗng: ghi rõ chưa có nguồn độc lập nếu chưa đối chiếu.
@@ -2485,7 +2485,7 @@ def parse_financial_df(symbol, df, statement_type_raw, ky_bao_cao, min_year=2000
                 for row_idx, val in df[col].items():
                     if pd.notna(val):
                         fv = format_value(val)
-                        if fv is not None:  # Ô rỗng đã bị format_value loại; số 0 nguồn được giữ.
+                        if fv is not None and fv != 0:  # Bỏ dòng BCTC 0/ô trống ngay lúc cào.
                             metric_vn = force_vietnamese_label(str(row_idx).strip(), statement_type_vn)
                             if not metric_vn:
                                 continue
@@ -2811,7 +2811,7 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
                 df = df[df['Mã chứng khoán'].isin(target_symbols)]
                 for _, row in df.iterrows():
                     fv = format_value(row['Giá trị'])
-                    if fv is None: continue  # Giá trị thiếu bị loại; 0 được giữ nếu nguồn ghi rõ.
+                    if fv is None or fv == 0: continue  # Bỏ ô thiếu/0 trong dòng BCTC.
                     symbol = row['Mã chứng khoán']
                     company_name, sector_name = get_company_profile(symbol)
                     year_number = pd.to_numeric(row['Năm'], errors='coerce')
@@ -3088,19 +3088,26 @@ def apply_first_principles_cleaning(df):
         & work["Giá trị"].notna()
         & np.isfinite(work["Giá trị"])
     )
-    zero_valid_rows = int((work["Giá trị"].eq(0) & ~missing_core & work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS) & numeric_valid).sum())
+    is_statement_row = work["Loại báo cáo"].astype(str).str.casefold().str.contains(
+        r"bảng cân đối|kết quả kinh doanh|lưu chuyển tiền", regex=True, na=False
+    )
+    zero_statement_rows = work["Giá trị"].eq(0) & is_statement_row
+    zero_valid_rows = int((work["Giá trị"].eq(0) & ~zero_statement_rows & ~missing_core & work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS) & numeric_valid).sum())
     zero_placeholder_rows = int((work["Giá trị"].eq(0) & missing_core).sum())
     valid_rows = (
         work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS)
         & ~missing_core
         & numeric_valid
+        & ~zero_statement_rows
     )
     removed_blank_or_invalid = int((~valid_rows).sum())
     work = work.loc[valid_rows].copy()
     if zero_placeholder_rows:
         print(f"  [Tầng 1/5] 🧹 Loại {zero_placeholder_rows:,} dòng 0 thiếu khóa/nhãn (placeholder).")
+    if zero_statement_rows.any():
+        print(f"  [Tầng 1/5] 🧹 Loại {int(zero_statement_rows.sum()):,} dòng BCTC giá trị 0 theo yêu cầu xuất dữ liệu.")
     if zero_valid_rows:
-        print(f"  [Tầng 1/5] ℹ️ Giữ {zero_valid_rows:,} giá trị 0 do nguồn ghi nhận; ô trống/thiếu số vẫn bị loại.")
+        print(f"  [Tầng 1/5] ℹ️ Giữ {zero_valid_rows:,} số 0 ngoài BCTC.")
     if removed_blank_or_invalid:
         print(f"  [Tầng 1/5] 🧹 Loại {removed_blank_or_invalid:,} dòng thiếu khóa/nhãn hoặc giá trị không hợp lệ.")
     print(f"  [Tầng 1/5] Cấu trúc + danh mục + nhãn bắt buộc + số hữu hạn: {len(work):,}/{before:,} dòng; mọi dòng thiếu số đã bị loại.")
