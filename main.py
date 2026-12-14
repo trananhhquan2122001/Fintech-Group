@@ -1032,6 +1032,9 @@ DOCUMENT_METADATA_COLUMNS = [
     "Phạm vi báo cáo", "Chế độ kế toán", "Đơn vị tiền tệ", "Đơn vị gốc",
     "Phiên bản BCTC", "Ngày công bố", "Ngày kiểm toán", "Kiểm toán viên",
     "Ý kiến kiểm toán", "Mã tài liệu", "SHA256 tài liệu", "Link báo cáo gốc",
+    "Giá trị nguồn", "Cách ghi trong nguồn", "Đơn vị chuẩn", "Ngày bắt đầu kỳ", "Cơ sở kỳ",
+    "Trạng thái kiểm toán", "Tình trạng điều chỉnh", "Tên tài liệu nguồn",
+    "Loại tài liệu nguồn", "Bảng nguồn", "Trang nguồn",
 ]
 
 VN_TO_EN_MAP = {
@@ -1898,8 +1901,14 @@ def format_value(x):
         return None
     if isinstance(x, str):
         s = x.strip().replace(' ', '').replace('\u00a0', '')
-        if not s or s.lower() in ('nan', 'none', 'null', '-', ''):
+        # These tokens mean “not reported”, never numeric zero. Providers use
+        # several Unicode dash and N/A spellings for empty statement cells.
+        if not s or s.casefold() in {
+            'nan', 'none', 'null', '-', '--', '—', '–', '−', 'n/a', 'na',
+            'n.a.', 'notavailable', 'notreported', 'undefined',
+        }:
             return None
+        s = s.replace('−', '-')
         neg = s.startswith('(') and s.endswith(')')
         if neg:
             s = s[1:-1]
@@ -1936,8 +1945,12 @@ def exact_numeric_text(value):
     except (TypeError, ValueError):
         pass
     text = str(value).strip().replace('\u00a0', '').replace(' ', '')
-    if not text or text.lower() in {'nan', 'none', 'null', '-'}:
+    if not text or text.casefold() in {
+        'nan', 'none', 'null', '-', '--', '—', '–', '−', 'n/a', 'na',
+        'n.a.', 'notavailable', 'notreported', 'undefined',
+    }:
         return None
+    text = text.replace('−', '-')
     negative = text.startswith('(') and text.endswith(')')
     if negative:
         text = text[1:-1]
@@ -3053,16 +3066,26 @@ def apply_first_principles_cleaning(df):
     work["Chỉ tiêu tiếng Việt"] = work["Chỉ tiêu tiếng Việt"].fillna("").astype(str).str.strip()
     for col in ("Loại báo cáo", "Loại kỳ", "Ngày kỳ"):
         work[col] = work[col].fillna("").astype(str).str.strip()
-    # Keep a canonical copy of the source number before pandas converts it to float.
-    # This copy is used for CSV output so large BCTC amounts do not lose digits.
-    work["_value_exact"] = work["Giá trị"].map(exact_numeric_text)
-    work["Giá trị"] = pd.to_numeric(work["Giá trị"].astype(str).str.replace(",", "", regex=False).str.strip(), errors="coerce")
-    placeholder_tokens = {"", "nan", "none", "null", "n/a", "na", "-", "--", "undefined"}
+    # Normalize at the ingestion boundary. Missing markers are rejected before
+    # pandas conversion so they can never be confused with an actual source 0.
+    # Keep the exact decimal text separately for lossless CSV output.
+    raw_values = work["Giá trị"].copy()
+    normalized_values = raw_values.map(format_value)
+    work["_value_exact"] = normalized_values.map(exact_numeric_text)
+    work["Giá trị"] = pd.to_numeric(
+        normalized_values.map(lambda value: str(value) if value is not None else np.nan),
+        errors="coerce",
+    )
+    placeholder_tokens = {"", "nan", "none", "null", "n/a", "na", "n.a.", "-", "--", "—", "–", "−", "undefined", "not available", "not reported"}
     core_text_cols = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
     missing_core = pd.Series(False, index=work.index)
     for col in core_text_cols:
         missing_core |= work[col].astype(str).str.strip().str.casefold().isin(placeholder_tokens)
-    numeric_valid = work["Giá trị"].notna() & np.isfinite(work["Giá trị"])
+    numeric_valid = (
+        work["_value_exact"].notna()
+        & work["Giá trị"].notna()
+        & np.isfinite(work["Giá trị"])
+    )
     zero_valid_rows = int(((work["Giá trị"] == 0) & ~missing_core & work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS) & numeric_valid).sum())
     zero_placeholder_rows = int(((work["Giá trị"] == 0) & missing_core).sum())
     valid_rows = (
@@ -3078,7 +3101,7 @@ def apply_first_principles_cleaning(df):
         print(f"  [Tầng 1/5] ℹ️ Giữ {zero_valid_rows:,} số 0 có đủ mã/kỳ/ngày/chỉ tiêu; không coi số 0 thật là ô trống.")
     if removed_blank_or_invalid:
         print(f"  [Tầng 1/5] 🧹 Loại {removed_blank_or_invalid:,} dòng thiếu khóa/nhãn hoặc giá trị không hợp lệ.")
-    print(f"  [Tầng 1/5] Cấu trúc + danh mục + nhãn bắt buộc + số hữu hạn: {len(work):,}/{before:,} dòng.")
+    print(f"  [Tầng 1/5] Cấu trúc + danh mục + nhãn bắt buộc + số hữu hạn: {len(work):,}/{before:,} dòng; mọi dòng thiếu số đã bị loại.")
     if work.empty:
         return empty
 
@@ -3149,7 +3172,24 @@ def apply_first_principles_cleaning(df):
         return empty
 
     # Tier 4: compare independent providers only; mirrors/cached FINEX are not confirmation.
-    keys = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
+    # Keep distinct statement scope/currency/accounting bases as separate facts.
+    # A blank or unknown basis never gets merged into a known consolidated row.
+    for col in (
+        "Phạm vi báo cáo", "Chế độ kế toán", "Đơn vị tiền tệ", "Đơn vị chuẩn",
+        "Cơ sở kỳ", "Ngày bắt đầu kỳ", "Tình trạng điều chỉnh",
+    ):
+        if col not in work:
+            work[col] = ""
+        normalized = work[col].fillna("").astype(str).str.strip().str.casefold()
+        if col == "Phạm vi báo cáo":
+            normalized = normalized.replace({"consolidated": "hợp nhất", "separate": "riêng lẻ"})
+        work[f"_group_{col}"] = normalized
+    keys = [
+        "Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt",
+        "_group_Phạm vi báo cáo", "_group_Chế độ kế toán",
+        "_group_Đơn vị tiền tệ", "_group_Đơn vị chuẩn",
+        "_group_Cơ sở kỳ", "_group_Ngày bắt đầu kỳ", "_group_Tình trạng điều chỉnh",
+    ]
     work["_priority"] = pd.to_numeric(work["_priority"], errors="coerce").fillna(99)
     work["_provider"] = work["_provider"].fillna("").astype(str).str.strip().replace("", "Không rõ nguồn · cần xác minh")
     work["_source"] = work["_source"].fillna("").astype(str).str.strip().replace("", "UNKNOWN")
@@ -3177,14 +3217,20 @@ def apply_first_principles_cleaning(df):
         independent = group[group["_source"].isin(independent_sources)]
         # Two APIs are only a numeric cross-check when currency, unit,
         # accounting basis, and consolidation scope are explicit and equal.
-        compare_meta = ["Đơn vị tiền tệ", "Đơn vị gốc", "Chế độ kế toán", "Phạm vi báo cáo"]
+        compare_meta = [
+            "Đơn vị tiền tệ", "Đơn vị chuẩn", "Chế độ kế toán", "Phạm vi báo cáo",
+            "Cơ sở kỳ", "Ngày bắt đầu kỳ", "Tình trạng điều chỉnh",
+        ]
         for col in compare_meta:
             if col not in independent:
                 independent[col] = ""
             independent[col] = independent[col].fillna("").astype(str).str.strip().str.casefold()
         comparable = independent.copy()
         if not comparable.empty:
-            complete_meta = comparable[compare_meta].ne("").all(axis=1)
+            unknown_meta = {"", "not_stated", "không nêu", "unknown", "n/a", "na", "chưa rõ", "khác", "other"}
+            complete_meta = comparable[compare_meta].apply(
+                lambda column: column.astype(str).str.strip().str.casefold().map(lambda value: value not in unknown_meta)
+            ).all(axis=1)
             comparable = comparable.loc[complete_meta]
         meta_signature_count = comparable[compare_meta].drop_duplicates().shape[0] if not comparable.empty else 0
         if meta_signature_count != 1:
@@ -3782,6 +3828,17 @@ def main():
         df_clean = reconcile_with_official_filings(df_clean)
         # Chỉ gắn cờ EPS lệch mạnh so với LNST/số cổ phiếu cùng kỳ; không ghi đè số nguồn.
         df_clean = flag_eps_unit_mismatches(df_clean)
+        # Tier 5 export guard: remove any row that became blank/non-numeric
+        # during reconciliation or derived-metric assembly. A genuine 0 remains
+        # numeric and is retained; missing markers are never rewritten as 0.
+        normalized_export_values = df_clean["Giá trị"].map(format_value)
+        has_numeric_value = normalized_export_values.map(lambda value: value is not None)
+        removed_no_value = int((~has_numeric_value).sum())
+        if removed_no_value:
+            df_clean = df_clean.loc[has_numeric_value].copy()
+            normalized_export_values = normalized_export_values.loc[has_numeric_value]
+            print(f"  [Tầng 5/5] 🧹 Loại {removed_no_value:,} dòng không có giá trị số trước khi xuất.")
+        df_clean["Giá trị"] = normalized_export_values
         unique_key = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
         duplicate_rows = int(df_clean.duplicated(subset=unique_key, keep=False).sum())
         if duplicate_rows:
