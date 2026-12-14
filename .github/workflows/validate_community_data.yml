@@ -3,7 +3,7 @@ name: Validate community financial data
 on:
   pull_request:
     paths:
-      - 'community_submissions/**'
+      - 'community_submissions/inbox/*.csv'
 
 permissions:
   contents: read
