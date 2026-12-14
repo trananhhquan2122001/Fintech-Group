@@ -1,7 +1,17 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v25.2 (120 HOSE + AUDITABLE INDUSTRY/PENMAN SIDECARS)
+FINEX VN STOCK DATABASE CRAWLER - v25.5 (120 HOSE + NO EMPTY ROWS/CROSSCHECK CELLS)
 ================================================================================
+Changelog v25.5:
+  ✅ Bỏ bản ghi thiếu mã/kỳ/ngày/chỉ tiêu/giá trị trước khi xuất; không biến ô trống hoặc dấu gạch thành 0.
+  ✅ Cột Nguồn đối chiếu không còn để rỗng: ghi rõ chưa có nguồn độc lập nếu chưa đối chiếu.
+  ✅ Giữ số 0 có đủ khóa dữ liệu; số 0 là số liệu thật không bị xóa hàng loạt.
 Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu provenance):
+  ✅ v25.4: Loại dòng thiếu khóa/nhãn rỗng trước khi lưu; không đổi số 0 tài chính hợp lệ;
+     chuẩn hóa quý trước khử trùng; xung đột cùng kỳ được giữ bản ưu tiên và gắn cờ.
+  ✅ v25.3: Ghi nhãn nguyên bản, mã chỉ tiêu, kỳ nguồn, nhà cung cấp, URL và mức tin cậy;
+     chỉ so sánh hai nguồn khi đơn vị/tiền tệ/phạm vi/chế độ kế toán tương thích;
+     sửa nhầm nhãn VPS thành VNDirect; giữ số 0 BCTC; ROE/ROA năm dùng số dư bình quân,
+     bỏ ROE/ROA và P/E quý để tránh trộn kỳ.
   ✅ v25.1: Giữ số 0 hợp lệ; gắn cờ EPS lệch trên 10 lần so với LNST/số cổ phiếu cùng kỳ;
      không ghi đè giá trị nguồn; chỉ phát cảnh báo để rà kỳ/đơn vị/phạm vi hợp nhất.
   ✅ v25.0: Không để chỉ số dẫn xuất ghi đè số nguồn; gắn cờ EPS ngoại lệ;
@@ -74,6 +84,7 @@ import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
 from urllib.parse import urlparse
+from community_data import load_approved_contributions
 
 # --- Bộ đối chiếu BCTC gốc gộp trong main.py để chạy độc lập ---
 MANIFEST_DEFAULT = os.environ.get(
@@ -157,37 +168,26 @@ def _parse_number(raw: str) -> Decimal | None:
     return -value if negative else value
 
 
-def _unit_multiplier(unit: object, text: str = "") -> Decimal | None:
-    """Return a scale only for an explicit, unambiguous unit declaration."""
+def _unit_multiplier(unit: object, text: str) -> Decimal | None:
     key = _norm(unit)
-    aliases = {
-        Decimal(1): {"vnd", "dong", "dong viet nam", "vietnam dong", "don vi dong", "1 vnd"},
-        Decimal(1000): {"thousand vnd", "nghin vnd", "nghin dong", "ngan dong", "ngan vnd", "nghin dong viet nam"},
-        Decimal(1000000): {"million vnd", "trieu vnd", "trieu dong", "trieu dong viet nam"},
-        Decimal(1000000000): {"billion vnd", "ty vnd", "ty dong", "ty dong viet nam"},
+    explicit = {
+        "vnd": Decimal(1), "dong": Decimal(1), "dong viet nam": Decimal(1),
+        "thousand vnd": Decimal(1000), "nghin vnd": Decimal(1000), "nghin dong": Decimal(1000),
+        "million vnd": Decimal(1000000), "trieu vnd": Decimal(1000000), "trieu dong": Decimal(1000000),
+        "billion vnd": Decimal(1000000000), "ty vnd": Decimal(1000000000), "ty dong": Decimal(1000000000),
     }
-    # Explicit metadata must identify a unit exactly. Reject mixed/ambiguous labels.
-    for multiplier, names in aliases.items():
-        if key in names:
-            return multiplier
+    if key in explicit:
+        return explicit[key]
     page_key = _norm(text)
     found = set()
-    if re.search(r"\b(?:trieu dong|trieu vnd)\b", page_key): found.add(Decimal(1000000))
-    if re.search(r"\b(?:nghin dong|nghin vnd|ngan dong|ngan vnd)\b", page_key): found.add(Decimal(1000))
-    if re.search(r"\b(?:ty dong|ty vnd)\b", page_key): found.add(Decimal(1000000000))
+    if "trieu dong" in page_key or "trieu vnd" in page_key:
+        found.add(Decimal(1000000))
+    if "nghin dong" in page_key or "nghin vnd" in page_key:
+        found.add(Decimal(1000))
+    if "ty dong" in page_key or "ty vnd" in page_key:
+        found.add(Decimal(1000000000))
+    # Never guess the unit from the size of the number.
     return next(iter(found)) if len(found) == 1 else None
-
-
-def _scale_exact_value(value: object, multiplier: Decimal) -> str | None:
-    """Scale a reported number without routing it through binary float."""
-    exact = exact_numeric_text(value)
-    if exact is None:
-        return None
-    try:
-        scaled = Decimal(exact) * multiplier
-    except (InvalidOperation, ValueError):
-        return None
-    return exact_numeric_text(scaled)
 
 
 def _archive_official_pdf(pdf_bytes: bytes, url: str, manifest_rows: list[dict[str, object]] | None = None) -> str:
@@ -347,6 +347,9 @@ def flag_eps_unit_mismatches(df: pd.DataFrame) -> pd.DataFrame:
         "cổ phiếu đã phát hành", "số lượng cổ phiếu lưu hành",
     }
     period_keys = ["Mã chứng khoán", "Loại kỳ", "Ngày kỳ"]
+    for meta_col in ("Phạm vi báo cáo", "Chế độ kế toán", "Đơn vị tiền tệ", "Đơn vị gốc"):
+        if meta_col in out.columns:
+            period_keys.append(meta_col)
     out["_eps_check_label"] = labels
     out["_eps_check_value"] = pd.to_numeric(out["Giá trị"], errors="coerce")
     flagged = 0
@@ -397,7 +400,7 @@ def reconcile_with_official_filings(df: pd.DataFrame, manifest_path: str | None 
     for col in DOCUMENT_METADATA_COLUMNS:
         if col not in out.columns:
             out[col] = ""
-    for col in ("Nguồn đối chiếu", "Trạng thái kiểm tra", "Số nguồn đối chiếu"):
+    for col in ("Nguồn đối chiếu", "Trạng thái kiểm tra", "Số nguồn đối chiếu", "Mức độ tin cậy"):
         if col not in out:
             out[col] = "" if col != "Số nguồn đối chiếu" else 0
     path = manifest_path or MANIFEST_DEFAULT
@@ -527,10 +530,13 @@ def reconcile_with_official_filings(df: pd.DataFrame, manifest_path: str | None 
             "unreadable": "Chưa trích xuất xác nhận được từ BCTC gốc",
         }[best_status])
         if best_status == "match":
+            out.at[idx, "Mức độ tin cậy"] = "A · khớp chỉ tiêu với BCTC gốc"
             try:
                 out.at[idx, "Số nguồn đối chiếu"] = int(float(row.get("Số nguồn đối chiếu", 0) or 0)) + 1
             except (TypeError, ValueError):
                 out.at[idx, "Số nguồn đối chiếu"] = 2
+        elif best_status in {"mismatch", "ambiguous"}:
+            out.at[idx, "Mức độ tin cậy"] = "D · BCTC gốc chưa khớp rõ"
     print("  🧾 [BCTC gốc] Đối chiếu: " + ", ".join(f"{key}={value:,}" for key, value in totals.items()))
     return out
 # --- Kết thúc bộ đối chiếu BCTC gốc ---
@@ -547,13 +553,19 @@ def _emergency_save(signum, frame):
         if _ALL_RECORDS_GLOBAL:
             df = pd.DataFrame(_ALL_RECORDS_GLOBAL)
             os.makedirs('data', exist_ok=True)
+            # Raw provider records can mix int years with year strings. CSV is
+            # the safest/fastest emergency format and preserves the partial run.
+            if 'Năm' in df.columns:
+                df['Năm'] = df['Năm'].map(
+                    lambda value: '' if value is None or pd.isna(value) else str(value).strip()
+                )
             df.to_csv('data/_emergency_backup.csv', index=False, encoding='utf-8-sig')
-            df.to_parquet('data/_emergency_backup.parquet', engine='pyarrow', index=False)
             q = len(df[df.get('Loại kỳ') == 'Quý']) if 'Loại kỳ' in df.columns else 0
-            print(f"  ✅ Đã lưu {len(df):,} dòng (Quý: {q:,})!")
+            print(f"  ✅ Đã lưu CSV khẩn cấp {len(df):,} dòng (Quý: {q:,}); bỏ Parquet để tránh lỗi schema khi đang bị dừng.")
     except Exception as e:
         print(f"  ❌ Lưu khẩn cấp lỗi: {e}")
-    sys.exit(0)
+    # A partial run must remain a failed workflow; do not report success.
+    sys.exit(128 + int(signum))
 
 signal.signal(signal.SIGTERM, _emergency_save)
 signal.signal(signal.SIGINT, _emergency_save)
@@ -1019,7 +1031,7 @@ STANDARD_COLUMNS = [
 DOCUMENT_METADATA_COLUMNS = [
     "Phạm vi báo cáo", "Chế độ kế toán", "Đơn vị tiền tệ", "Đơn vị gốc",
     "Phiên bản BCTC", "Ngày công bố", "Ngày kiểm toán", "Kiểm toán viên",
-    "Ý kiến kiểm toán", "Mã tài liệu", "Mã chỉ tiêu nguồn", "SHA256 tài liệu", "Link báo cáo gốc",
+    "Ý kiến kiểm toán", "Mã tài liệu", "SHA256 tài liệu", "Link báo cáo gốc",
 ]
 
 VN_TO_EN_MAP = {
@@ -1045,7 +1057,7 @@ PROVENANCE_TO_DB = {
 PRIORITY_MAP = {
     'OFFICIAL_FILING': 0, 'VNDIRECT_BCTC': 10, 'VN_FINANCIAL': 10,
     'INDICES': 15, 'YF_QUARTER': 20, 'YFINANCE': 20, 'VNDIRECT': 20,
-    'VPS': 30, 'DAILY': 70, 'SUPABASE_HIGH': 90, 'SUPABASE': 90,
+    'VPS': 30, 'DAILY': 70, 'COMMUNITY': 80, 'SUPABASE_HIGH': 90, 'SUPABASE': 90,
 }
 
 UPSTREAM_SOURCES = (
@@ -1068,6 +1080,7 @@ SOURCE_REGISTRY = {
     "VNDIRECT": "VNDirect Finfo/DChart",
     "VNDIRECT_BCTC": "VNDirect Finfo financial statements",
     "VPS": "VPS market-data endpoint",
+    "COMMUNITY": "FINEX Community submission · chưa xác minh độc lập",
     "SUPABASE": "Supabase legacy snapshot",
     "SUPABASE_HIGH": "Supabase legacy snapshot",
     "DERIVED": "FINEX derived formula",
@@ -1075,6 +1088,8 @@ SOURCE_REGISTRY = {
 PROVENANCE_COLUMNS = [
     "Nguồn dữ liệu", "Nguồn đối chiếu", "Thời điểm cào UTC",
     "Trạng thái kiểm tra", "Số nguồn đối chiếu",
+    "Nhãn nguồn nguyên bản", "Mã chỉ tiêu nguồn", "Kỳ nguồn",
+    "Nhà cung cấp ghi nhận", "URL nguồn", "Mức độ tin cậy",
 ]
 OUTPUT_COLUMNS = STANDARD_COLUMNS + PROVENANCE_COLUMNS
 OUTPUT_COLUMNS += DOCUMENT_METADATA_COLUMNS
@@ -1446,111 +1461,48 @@ def load_120_hose_tickers():
     return {ticker: "HOSE" for ticker in HOSE_TICKERS_120}
 
 
-# Industry taxonomy is intentionally separate from exchange codes. The CSV can
-# override a ticker's primary peer group and quality profile without code edits.
-INDUSTRY_GROUP_TICKERS = {
-    "Ngân hàng": "ACB BID CTG EIB HDB LPB MBB MSB NAB OCB SHB SSB STB TCB TPB VCB VIB VPB",
-    "Chứng khoán": "AGR BSI CTS DSE FTS HCM SSI TCX VCI VCK VIX VND VPX",
-    "Tài chính khác": "EVF",
-    "Bảo hiểm": "BMI BVH",
-    "Bất động sản & Khu công nghiệp": "BCM DIG DXG HDC HDG IJC KBC KDH NLG NVL PDR SIP SJS SZC TAL TCH TDC VHM VPI VRE",
-    "Xây dựng, hạ tầng & tư vấn kỹ thuật": "CII CTD CTI HHV PC1 TV2 VCG",
-    "Điện & tiện ích điện": "NT2 POW REE SBA SJD TMP TTA VSH",
-    "Nước & môi trường": "BWE TDM",
-    "Dầu khí": "BSR GAS PLX PVD",
-    "Vận tải, cảng & logistics": "GMD HVN PVT VJC VSC VTP",
-    "Công nghệ & hạ tầng số": "CMG CTR FPT",
-    "Bán lẻ & phân phối": "DGW FRT MWG PET",
-    "Hàng tiêu dùng & thực phẩm": "KDC MCH MSN SAB VNM",
-    "Nông nghiệp, thủy sản & cao su": "ANV BAF DBC DPR GVR HAG LSS PAN PHR SBT VHC",
-    "Vật liệu xây dựng & hóa chất": "BFC BMP DCM DGC DHC DPM HPG HSG HT1 NKG VGC",
-    "Dệt may": "TCM",
-    "Thiết bị điện": "GEE",
-    "Tập đoàn đa ngành": "GEX VIC",
-    "Du lịch, khách sạn & nghỉ dưỡng": "VPL",
-}
-QUALITY_PROFILE_BY_GROUP = {
-    "Ngân hàng": "financial", "Chứng khoán": "financial", "Tài chính khác": "financial",
-    "Bảo hiểm": "financial", "Bất động sản & Khu công nghiệp": "project",
-    "Xây dựng, hạ tầng & tư vấn kỹ thuật": "construction", "Điện & tiện ích điện": "utility",
-    "Nước & môi trường": "utility", "Dầu khí": "energy", "Vận tải, cảng & logistics": "transport",
-    "Công nghệ & hạ tầng số": "technology", "Bán lẻ & phân phối": "consumer",
-    "Hàng tiêu dùng & thực phẩm": "consumer", "Nông nghiệp, thủy sản & cao su": "agriculture",
-    "Vật liệu xây dựng & hóa chất": "manufacturing", "Dệt may": "manufacturing",
-    "Thiết bị điện": "manufacturing", "Tập đoàn đa ngành": "conglomerate",
-    "Du lịch, khách sạn & nghỉ dưỡng": "hospitality",
-}
-INDUSTRY_TAXONOMY_PATH = os.environ.get("FINEX_INDUSTRY_TAXONOMY", "config/industry_taxonomy.csv")
-
-def _load_industry_taxonomy():
-    taxonomy = {}
-    for group, raw_tickers in INDUSTRY_GROUP_TICKERS.items():
-        profile = QUALITY_PROFILE_BY_GROUP[group]
-        for ticker in raw_tickers.split():
-            if ticker in taxonomy:
-                raise RuntimeError(f"Mã ngành bị gán trùng: {ticker}")
-            taxonomy[ticker] = {"industry_group": group, "quality_profile": profile}
-    if set(taxonomy) != HOSE_TICKER_SET:
-        raise RuntimeError(
-            f"Taxonomy phải phủ đúng 120 mã; thiếu={sorted(HOSE_TICKER_SET-set(taxonomy))}; "
-            f"thừa={sorted(set(taxonomy)-HOSE_TICKER_SET)}"
-        )
-    if os.path.isfile(INDUSTRY_TAXONOMY_PATH):
-        override = pd.read_csv(INDUSTRY_TAXONOMY_PATH, dtype=str, keep_default_na=False)
-        required = {"ticker", "industry_group", "quality_profile"}
-        if not required.issubset(override.columns):
-            raise RuntimeError(f"Taxonomy CSV thiếu cột: {sorted(required-set(override.columns))}")
-        override["ticker"] = override["ticker"].str.strip().str.upper()
-        if override["ticker"].duplicated().any():
-            dupes = override.loc[override["ticker"].duplicated(False), "ticker"].unique().tolist()
-            raise RuntimeError(f"Taxonomy CSV có mã trùng: {dupes}")
-        unknown = sorted(set(override["ticker"]) - HOSE_TICKER_SET)
-        if unknown:
-            raise RuntimeError(f"Taxonomy CSV có mã ngoài universe HOSE: {unknown}")
-        for row in override.to_dict("records"):
-            ticker = row["ticker"]
-            group = row["industry_group"].strip()
-            profile = row["quality_profile"].strip().lower()
-            if not group or profile not in {"financial", "project", "construction", "utility", "energy", "transport", "technology", "consumer", "agriculture", "manufacturing", "conglomerate", "hospitality"}:
-                raise RuntimeError(f"Taxonomy không hợp lệ cho {ticker}: group={group!r}, profile={profile!r}")
-            taxonomy[ticker] = {"industry_group": group, "quality_profile": profile}
-    return taxonomy
-
-INDUSTRY_TAXONOMY = _load_industry_taxonomy()
-FINANCIAL_QUALITY_PROFILES = frozenset({"financial"})
-# Configure which accounting-quality dimensions apply to each peer profile.
-# These are screening rules, not intrinsic-value formulas or universal cutoffs.
-INDUSTRY_SCREEN_RULES = {
-    "financial": frozenset({"roe", "roa", "income_growth", "revenue_growth"}),
-    "project": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
-    "construction": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
-    "utility": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
-    "energy": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
-    "transport": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "leverage"}),
-    "technology": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
-    "consumer": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
-    "agriculture": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
-    "manufacturing": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
-    "conglomerate": frozenset({"roe", "roa", "cfo_conversion", "leverage"}),
-    "hospitality": frozenset({"roe", "roa", "net_margin", "cfo_conversion", "revenue_growth", "leverage"}),
-}
-
-@lru_cache(maxsize=240)
-def get_industry_profile(symbol):
-    symbol = str(symbol or "").strip().upper()
-    return INDUSTRY_TAXONOMY.get(symbol, {"industry_group": "Khác · cần xác minh", "quality_profile": "conglomerate"})
-
 def get_company_profile(symbol):
     symbol = str(symbol or "").strip().upper()
     if symbol not in HOSE_TICKER_SET:
-        return symbol or "N/A", "Chỉ số thị trường" if symbol == "VN-INDEX" else "Khác"
+        return symbol or "N/A", "Khác"
+    tech_list = ["FPT", "CMG", "CTR"]
+    bank_list = ["ACB", "BID", "CTG", "EIB", "HDB", "LPB", "MBB", "MSB", "NAB", "OCB", "SSB", "SHB", "STB", "TCB", "TPB", "VCB", "VIB", "VPB"]
+    securities_list = ["AGR", "BSI", "CTS", "DSE", "FTS", "HCM", "SSI", "VCI", "VCK", "VIX", "VND", "TCX", "VPX"]
+    insurance_list = ["BMI", "BVH"]
+    realestate_list = ["BCM", "DIG", "DXG", "HDC", "HDG", "IJC", "KBC", "KDH", "NLG", "NVL", "PDR", "SIP", "SJS", "SZC", "TAL", "TCH", "TDC", "VHM", "VIC", "VPI", "VPL", "VRE"]
+    construction_list = ["CII", "CTD", "CTI", "HHV", "PC1", "VCG"]
+    retail_list = ["DGW", "FRT", "MWG", "PET"]
+    energy_list = ["BSR", "GAS", "NT2", "PLX", "POW", "PVD", "PVT", "REE", "SBA", "SJD", "TTA", "TV2", "TMP", "VSH", "BWE", "TDM"]
+    materials_list = ["BFC", "BMP", "DGC", "DHC", "DCM", "DPM", "DPR", "GVR", "HPG", "HSG", "HT1", "NKG", "PHR", "TCM", "VGC"]
+    food_agri_list = ["ANV", "BAF", "DBC", "HAG", "KDC", "LSS", "MCH", "MSN", "PAN", "SAB", "SBT", "VHC", "VNM"]
+    transport_list = ["GMD", "HVN", "VJC", "VSC", "VTP"]
+    industrial_list = ["GEE", "GEX"]
+
+    if symbol in tech_list: sector = "Công nghệ thông tin & Hạ tầng số"
+    elif symbol in bank_list: sector = "Ngân hàng"
+    elif symbol in securities_list: sector = "Dịch vụ tài chính & Chứng khoán"
+    elif symbol in insurance_list: sector = "Bảo hiểm"
+    elif symbol == "EVF": sector = "Dịch vụ tài chính khác"
+    elif symbol in realestate_list: sector = "Bất động sản & Khu công nghiệp"
+    elif symbol in construction_list: sector = "Xây dựng & Hạ tầng"
+    elif symbol in retail_list: sector = "Bán lẻ & Phân phối"
+    elif symbol in energy_list: sector = "Năng lượng & Tiện ích"
+    elif symbol in materials_list: sector = "Vật liệu & Hóa chất"
+    elif symbol in food_agri_list: sector = "Nông nghiệp & Thực phẩm"
+    elif symbol in transport_list: sector = "Vận tải & Logistics"
+    elif symbol in industrial_list: sector = "Công nghiệp đa ngành"
+    else: sector = "Công nghiệp khác · cần xác minh"
+
     company_names = {
-        "ACB": "Ngân hàng TMCP Á Châu", "DHC": "CTCP Đông Hải Bến Tre",
+        "ACB": "Ngân hàng TMCP Á Châu",
+        "DHC": "CTCP Đông Hải Bến Tre",
         "DPR": "CTCP Cao su Đồng Phú",
         "TCM": "CTCP Dệt may - Đầu tư - Thương mại Thành Công",
         "TV2": "CTCP Tư vấn Xây dựng Điện 2",
     }
-    return company_names.get(symbol, f"Tên doanh nghiệp cần xác minh · {symbol}"), get_industry_profile(symbol)["industry_group"]
+    # Giữ danh bạ tên doanh nghiệp khớp tuyệt đối với universe 120 mã.
+    company_names = {ticker: name for ticker, name in company_names.items() if ticker in HOSE_TICKER_SET}
+    return company_names.get(symbol, f"Tên doanh nghiệp cần xác minh · {symbol}"), sector
 
 # ==========================================
 # 4. TRANSLATION MAP (GIỮ NGUYÊN 100% + BỔ SUNG ~170 KEY)
@@ -2419,7 +2371,7 @@ def fetch_vndirect_bctc_financials(symbol):
                 year_val, date_period = _period_from_item(item, report_type)
                 if not date_period: continue
                 fv = format_value(item.get('numericValue'))
-                if fv is None or fv == 0: continue
+                if fv is None: continue  # Giá trị 0 là số liệu BCTC hợp lệ, không tự ý loại.
                 metric_vn = clean_text(item.get('itemName', ''))
                 if not metric_vn:
                     metric_vn = fix_truncated_text(item.get('itemCode', ''))
@@ -2429,7 +2381,16 @@ def fetch_vndirect_bctc_financials(symbol):
                     'Mã chứng khoán': symbol, 'Tên doanh nghiệp': company_name,
                     'Tên ngành': sector_name, 'Loại báo cáo': stmt_vn,
                     'Loại kỳ': ky_bao_cao, 'Năm': str(year_val), 'Ngày kỳ': date_period,
-                    'Chỉ tiêu tiếng Việt': metric_vn, 'Giá trị': fv
+                    'Chỉ tiêu tiếng Việt': metric_vn, 'Giá trị': fv,
+                    '_raw_metric_label': str(item.get('itemName', '') or ''),
+                    '_raw_item_code': str(item.get('itemCode', '') or ''),
+                    '_raw_period_type': str(report_type),
+                    '_raw_period_date': str(item.get('reportDate') or item.get('period') or date_period),
+                    '_source_url': 'https://api-finfo.vndirect.com.vn/v4/financial_statements',
+                    'Phạm vi báo cáo': str(item.get('scope') or item.get('reportScope') or ''),
+                    'Chế độ kế toán': str(item.get('accountingRegime') or item.get('accountingStandard') or ''),
+                    'Đơn vị tiền tệ': str(item.get('currency') or ''),
+                    'Đơn vị gốc': str(item.get('unit') or item.get('unitName') or ''),
                 })
     return records
 
@@ -2509,7 +2470,7 @@ def parse_financial_df(symbol, df, statement_type_raw, ky_bao_cao, min_year=2000
                 for row_idx, val in df[col].items():
                     if pd.notna(val):
                         fv = format_value(val)
-                        if fv is not None and fv != 0:
+                        if fv is not None:  # Giữ số 0 gốc trong bảng tài chính.
                             metric_vn = force_vietnamese_label(str(row_idx).strip(), statement_type_vn)
                             if not metric_vn:
                                 continue
@@ -2517,7 +2478,14 @@ def parse_financial_df(symbol, df, statement_type_raw, ky_bao_cao, min_year=2000
                                 'Mã chứng khoán': symbol, 'Tên doanh nghiệp': company_name,
                                 'Tên ngành': sector_name, 'Loại báo cáo': statement_type_vn,
                                 'Loại kỳ': ky_bao_cao, 'Năm': year_val, 'Ngày kỳ': date_period,
-                                'Chỉ tiêu tiếng Việt': metric_vn, 'Giá trị': fv
+                                'Chỉ tiêu tiếng Việt': metric_vn, 'Giá trị': fv,
+                                '_raw_metric_label': str(row_idx),
+                                '_raw_item_code': '',
+                                '_raw_period_type': str(ky_bao_cao),
+                                '_raw_period_date': str(col),
+                                '_source_url': f"https://finance.yahoo.com/quote/{symbol}.VN/financials/",
+                                'Phạm vi báo cáo': '', 'Chế độ kế toán': '',
+                                'Đơn vị tiền tệ': '', 'Đơn vị gốc': '',
                             })
     except Exception: pass
     return records
@@ -2539,7 +2507,9 @@ def fetch_historical_dividends(symbol, ticker_obj, min_year=2000):
                                 'Mã chứng khoán': symbol, 'Tên doanh nghiệp': company_name,
                                 'Tên ngành': sector_name, 'Loại báo cáo': 'Chỉ số thị trường, Định giá & Cổ tức',
                                 'Loại kỳ': 'Sự kiện cổ tức', 'Năm': year_val, 'Ngày kỳ': date_str,
-                                'Chỉ tiêu tiếng Việt': 'Lịch sử trả cổ tức bằng tiền (VND/Cổ phiếu)', 'Giá trị': fv
+                                'Chỉ tiêu tiếng Việt': 'Lịch sử trả cổ tức bằng tiền (VND/Cổ phiếu)', 'Giá trị': fv,
+                                '_raw_metric_label': 'Dividends', '_raw_period_date': date_str,
+                                '_source_url': f"https://finance.yahoo.com/quote/{symbol}.VN/history/"
                             })
     except Exception: pass
     return records
@@ -2824,14 +2794,9 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
                 if 'Giá trị' not in df.columns or 'Mã chứng khoán' not in df.columns: continue
                 df['Mã chứng khoán'] = df['Mã chứng khoán'].astype(str).str.strip().str.upper()
                 df = df[df['Mã chứng khoán'].isin(target_symbols)]
-                unit_columns = ('unit', 'value_unit', 'currency_unit', 'source_unit', 'unit_name', 'Đơn vị gốc')
-                unit_col = next((c for c in unit_columns if c in df.columns), None)
-                item_code_col = next((c for c in ('item_code', 'source_item_code') if c in df.columns), None)
-                if unit_col is None:
-                    print(f'  ⚠️ [vnfinancialdata/{stmt_key}] Nguồn không khai báo đơn vị; giữ nguyên value, không tự nhân/chia theo số chữ số.')
                 for _, row in df.iterrows():
                     fv = format_value(row['Giá trị'])
-                    if fv is None or fv == 0: continue
+                    if fv is None: continue  # Không xem 0 là dữ liệu thiếu.
                     symbol = row['Mã chứng khoán']
                     company_name, sector_name = get_company_profile(symbol)
                     year_number = pd.to_numeric(row['Năm'], errors='coerce')
@@ -2845,9 +2810,16 @@ def fetch_vnfinancialdata_bulk(ticker_market_map):
                         'Tên ngành': sector_name, 'Loại báo cáo': stmt_name,
                         'Loại kỳ': 'Năm', 'Năm': year_val, 'Ngày kỳ': f"{year_val}-12-31",
                         'Chỉ tiêu tiếng Việt': metric_vn, 'Giá trị': fv,
-                        '_source_unit': str(row.get(unit_col, '') or '').strip() if unit_col else '',
-                        'Đơn vị gốc': str(row.get(unit_col, '') or '').strip() if unit_col else 'Nguồn không công bố đơn vị; giữ nguyên value',
-                        'Mã chỉ tiêu nguồn': str(row.get(item_code_col, '') or '').strip() if item_code_col else ''
+                        '_raw_metric_label': str(row.get('item_name', row.get('item', '')) or ''),
+                        '_raw_item_code': str(row.get('item_code', '') or ''),
+                        '_raw_period_type': 'YEAR', '_raw_period_date': str(row.get('report_date', year_val)),
+                        # This library abstracts its upstream HTTP endpoint; do
+                        # not invent a URL when the adapter does not expose one.
+                        '_source_url': '',
+                        'Phạm vi báo cáo': str(row.get('scope', row.get('report_scope', '')) or ''),
+                        'Chế độ kế toán': str(row.get('accounting_regime', row.get('accounting_standard', '')) or ''),
+                        'Đơn vị tiền tệ': str(row.get('currency', '') or ''),
+                        'Đơn vị gốc': str(row.get('unit', row.get('unit_name', '')) or ''),
                     })
             except Exception as e:
                 print(f"  ⚠️ Lỗi {stmt_name} {exchange}: {e}")
@@ -2951,6 +2923,10 @@ def _add_source(records, source_name, priority=None):
     fetched_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     provider = SOURCE_REGISTRY.get(source_name, source_name)
     for r in records:
+        r.setdefault('_source_label', r.get('_raw_metric_label', r.get('Chỉ tiêu tiếng Việt', '')))
+        r.setdefault('_source_item_code', r.get('_raw_item_code', ''))
+        r.setdefault('_source_period', r.get('_raw_period_date', r.get('Ngày kỳ', '')))
+        r.setdefault('_source_provider', r.get('_provider') or provider)
         r['_source'] = source_name
         r['_priority'] = priority
         inherited_provider = ""
@@ -2965,12 +2941,6 @@ def _add_source(records, source_name, priority=None):
                 inherited_provider = candidate_text
                 break
         r['_provider'] = inherited_provider or str(provider)
-        unit_value = r.get('_source_unit') or r.get('Đơn vị gốc') or r.get('unit') or r.get('value_unit') or r.get('currency_unit')
-        try:
-            if unit_value is not None and not pd.isna(unit_value) and str(unit_value).strip().lower() not in {'', 'nan', 'none', 'null'}:
-                r['_source_unit'] = str(unit_value).strip()
-        except (TypeError, ValueError):
-            pass
         fetched_value = r.get('_fetched_at')
         try:
             if fetched_value is None or pd.isna(fetched_value) or str(fetched_value).strip().lower() in {"", "nan", "none", "null"}:
@@ -3078,43 +3048,41 @@ def apply_first_principles_cleaning(df):
             work[col] = default
     before = len(work)
 
-    # Tier 1: schema, ticker allowlist, numeric/finite values.
+    # Tier 1: schema, ticker allowlist, required labels, numeric/finite values.
     work["Mã chứng khoán"] = work["Mã chứng khoán"].fillna("").astype(str).str.strip().str.upper()
     work["Chỉ tiêu tiếng Việt"] = work["Chỉ tiêu tiếng Việt"].fillna("").astype(str).str.strip()
+    for col in ("Loại báo cáo", "Loại kỳ", "Ngày kỳ"):
+        work[col] = work[col].fillna("").astype(str).str.strip()
     # Keep a canonical copy of the source number before pandas converts it to float.
     # This copy is used for CSV output so large BCTC amounts do not lose digits.
     work["_value_exact"] = work["Giá trị"].map(exact_numeric_text)
     work["Giá trị"] = pd.to_numeric(work["Giá trị"].astype(str).str.replace(",", "", regex=False).str.strip(), errors="coerce")
-    work = work[work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS)]
-    work = work[work["Chỉ tiêu tiếng Việt"].str.lower().ne("")]
-    work = work[work["Giá trị"].notna() & np.isfinite(work["Giá trị"])]
-    print(f"  [Tầng 1/5] Cấu trúc + danh mục + số hữu hạn: {len(work):,}/{before:,} dòng.")
+    placeholder_tokens = {"", "nan", "none", "null", "n/a", "na", "-", "--", "undefined"}
+    core_text_cols = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
+    missing_core = pd.Series(False, index=work.index)
+    for col in core_text_cols:
+        missing_core |= work[col].astype(str).str.strip().str.casefold().isin(placeholder_tokens)
+    numeric_valid = work["Giá trị"].notna() & np.isfinite(work["Giá trị"])
+    zero_valid_rows = int(((work["Giá trị"] == 0) & ~missing_core & work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS) & numeric_valid).sum())
+    zero_placeholder_rows = int(((work["Giá trị"] == 0) & missing_core).sum())
+    valid_rows = (
+        work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS)
+        & ~missing_core
+        & numeric_valid
+    )
+    removed_blank_or_invalid = int((~valid_rows).sum())
+    work = work.loc[valid_rows].copy()
+    if zero_placeholder_rows:
+        print(f"  [Tầng 1/5] 🧹 Loại {zero_placeholder_rows:,} dòng 0 thiếu khóa/nhãn (placeholder).")
+    if zero_valid_rows:
+        print(f"  [Tầng 1/5] ℹ️ Giữ {zero_valid_rows:,} số 0 có đủ mã/kỳ/ngày/chỉ tiêu; không coi số 0 thật là ô trống.")
+    if removed_blank_or_invalid:
+        print(f"  [Tầng 1/5] 🧹 Loại {removed_blank_or_invalid:,} dòng thiếu khóa/nhãn hoặc giá trị không hợp lệ.")
+    print(f"  [Tầng 1/5] Cấu trúc + danh mục + nhãn bắt buộc + số hữu hạn: {len(work):,}/{before:,} dòng.")
     if work.empty:
         return empty
 
     # Tier 2: units, report periods, VAS and Vietnamese labels.
-    # Financial statement values are scaled only when the row carries an explicit
-    # source unit. Never infer a multiplier from trailing zero count or magnitude.
-    if "_source_unit" not in work.columns:
-        work["_source_unit"] = ""
-    if "Đơn vị gốc" not in work.columns:
-        work["Đơn vị gốc"] = ""
-    scaled_count = 0
-    financial_mask = work["Loại báo cáo"].astype(str).str.contains(_BCTC_RE, na=False)
-    for idx in work.index[financial_mask]:
-        unit = str(work.at[idx, "_source_unit"] or work.at[idx, "Đơn vị gốc"] or "").strip()
-        multiplier = _unit_multiplier(unit)
-        if multiplier is None or multiplier == 1:
-            continue
-        scaled_exact = _scale_exact_value(work.at[idx, "_value_exact"], multiplier)
-        if scaled_exact is None:
-            continue
-        work.at[idx, "_value_exact"] = scaled_exact
-        work.at[idx, "Giá trị"] = float(Decimal(scaled_exact))
-        work.at[idx, "Đơn vị gốc"] = f"{unit}; chuẩn hóa x{multiplier} về VND"
-        scaled_count += 1
-    if scaled_count:
-        print(f"  [Tầng 2/5] Chuẩn hóa {scaled_count:,} dòng BCTC theo đơn vị nguồn khai báo rõ.")
     work["Loại báo cáo"] = work["Loại báo cáo"].fillna("").astype(str).str.strip()
     work["Loại kỳ"] = work["Loại kỳ"].fillna("").astype(str).str.strip()
     period_map = {"annual": "Năm", "year": "Năm", "yearly": "Năm",
@@ -3191,15 +3159,42 @@ def apply_first_principles_cleaning(df):
         work.loc[missing_provider, "_provider"] = mapped_provider.fillna("Không rõ nguồn · cần xác minh")
     independent_sources = {"VN_FINANCIAL", "YFINANCE", "YF_QUARTER", "VNDIRECT_BCTC", "OFFICIAL_FILING"}
     work = work.sort_values(["_priority", "_fetched_at"], ascending=[True, False], kind="stable")
-    audit_rows = []
-    for _, group in work.groupby(keys, dropna=False, sort=False):
+    # Assign group ids once and do detailed Python-level reconciliation only
+    # for duplicated keys. The previous loop visited every one of ~460k rows
+    # as a separate group, causing the 20-minute workflow timeout.
+    work["_audit_group_id"] = work.groupby(keys, dropna=False, sort=False).ngroup()
+    group_sizes = work.groupby("_audit_group_id", sort=False).size()
+    duplicate_group_ids = set(group_sizes[group_sizes.gt(1)].index.tolist())
+    winner_rows = work.drop_duplicates("_audit_group_id", keep="first").copy()
+    winner_rows["_audit_sources"] = ""
+    winner_rows["_audit_count"] = 0
+    winner_rows["_recorded_provider_count"] = 0
+    winner_rows["_comparable_sources"] = ""
+    winner_rows["_audit_status"] = "Chưa đối chiếu độc lập"
+    audit_by_group = {}
+    duplicate_rows = work[work["_audit_group_id"].isin(duplicate_group_ids)]
+    for group_id, group in duplicate_rows.groupby("_audit_group_id", sort=False):
         independent = group[group["_source"].isin(independent_sources)]
-        per_provider = independent.groupby("_provider", sort=False)["Giá trị"].median()
+        # Two APIs are only a numeric cross-check when currency, unit,
+        # accounting basis, and consolidation scope are explicit and equal.
+        compare_meta = ["Đơn vị tiền tệ", "Đơn vị gốc", "Chế độ kế toán", "Phạm vi báo cáo"]
+        for col in compare_meta:
+            if col not in independent:
+                independent[col] = ""
+            independent[col] = independent[col].fillna("").astype(str).str.strip().str.casefold()
+        comparable = independent.copy()
+        if not comparable.empty:
+            complete_meta = comparable[compare_meta].ne("").all(axis=1)
+            comparable = comparable.loc[complete_meta]
+        meta_signature_count = comparable[compare_meta].drop_duplicates().shape[0] if not comparable.empty else 0
+        if meta_signature_count != 1:
+            comparable = comparable.iloc[0:0]
+        per_provider = comparable.groupby("_provider", sort=False)["Giá trị"].median()
         source_values = pd.to_numeric(per_provider, errors="coerce").dropna()
         source_count = int(source_values.index.nunique())
         spread = 0.0
         provider_inconsistent = False
-        for _, provider_rows in independent.groupby("_provider", sort=False):
+        for _, provider_rows in comparable.groupby("_provider", sort=False):
             provider_vals = pd.to_numeric(provider_rows["Giá trị"], errors="coerce").dropna()
             if len(provider_vals) > 1:
                 provider_spread = (float(provider_vals.max()) - float(provider_vals.min())) / max(abs(float(provider_vals.median())), 1.0)
@@ -3209,25 +3204,30 @@ def apply_first_principles_cleaning(df):
         if source_count > 1:
             center = float(np.median(source_values.values))
             spread = (float(source_values.max()) - float(source_values.min())) / max(abs(center), 1.0)
-        scale_hint = None
-        if source_count > 1 and len(source_values) > 1:
-            vals = [abs(float(x)) for x in source_values.values if math.isfinite(float(x)) and float(x) != 0]
-            if len(vals) > 1:
-                ratio = max(vals) / min(vals)
-                scale_hint = next((factor for factor in (1000, 1_000_000, 1_000_000_000)
-                                   if abs(ratio / factor - 1) <= 0.03), None)
+        recorded_provider_count = int(independent["_provider"].nunique()) if not independent.empty else 0
         status = ("Cần đối chiếu: cùng nguồn có số liệu mâu thuẫn" if provider_inconsistent
-                  else f"Cần đối chiếu: nghi lệch thang đo x{scale_hint}; không tự đổi giá trị" if scale_hint
                   else "Cần đối chiếu" if spread > CROSS_SOURCE_RELATIVE_TOLERANCE
                   else "Đã đối chiếu độc lập" if source_count > 1
                   else "Một nguồn độc lập" if source_count == 1
+                  else "Chưa đối chiếu: thiếu metadata tương thích" if recorded_provider_count > 1
                   else "Chưa đối chiếu độc lập")
-        winner = group.iloc[0].copy()
-        winner["_audit_sources"] = " | ".join(str(x) for x in source_values.index.tolist())
-        winner["_audit_count"] = source_count
-        winner["_audit_status"] = status
-        audit_rows.append(winner)
-    work = pd.DataFrame(audit_rows).reset_index(drop=True)
+        source_names = " | ".join(str(x) for x in source_values.index.tolist())
+        audit_by_group[group_id] = {
+            "_audit_sources": source_names,
+            "_audit_count": source_count,
+            "_recorded_provider_count": recorded_provider_count,
+            "_comparable_sources": source_names,
+            "_audit_status": status,
+        }
+    if audit_by_group:
+        audit_map = pd.DataFrame.from_dict(audit_by_group, orient="index")
+        audit_map.index.name = "_audit_group_id"
+        audit_map = audit_map.reindex(columns=["_audit_sources", "_audit_count", "_recorded_provider_count", "_comparable_sources", "_audit_status"])
+        winner_rows = winner_rows.set_index("_audit_group_id", drop=False)
+        for col in audit_map.columns:
+            winner_rows[col] = audit_map[col].reindex(winner_rows.index).combine_first(winner_rows[col])
+        winner_rows = winner_rows.reset_index(drop=True)
+    work = winner_rows
     conflicts = int(work["_audit_status"].astype(str).str.startswith("Cần đối chiếu").sum())
     print(f"  [Tầng 4/5] Đối chiếu nguồn: {len(work):,} chỉ tiêu; {conflicts:,} lệch quá ngưỡng.")
 
@@ -3236,7 +3236,7 @@ def apply_first_principles_cleaning(df):
     bctc = work[work["Loại báo cáo"].astype(str).str.contains("Bảng cân đối", na=False)]
     if not bctc.empty:
         try:
-            wide = bctc.pivot_table(index=["Mã chứng khoán", "Ngày kỳ"], columns="Chỉ tiêu tiếng Việt", values="Giá trị", aggfunc="first")
+            wide = bctc.pivot_table(index=["Mã chứng khoán", "Loại kỳ", "Ngày kỳ", "Phạm vi báo cáo"], columns="Chỉ tiêu tiếng Việt", values="Giá trị", aggfunc="first")
             assets = next((c for c in wide.columns if "Tổng tài sản" in str(c) or "Tổng cộng tài sản" in str(c)), None)
             liabs = next((c for c in wide.columns if "Nợ phải trả" in str(c)), None)
             equity = next((c for c in wide.columns if "Vốn chủ sở hữu" in str(c)), None)
@@ -3248,6 +3248,14 @@ def apply_first_principles_cleaning(df):
             print(f"  ⚠️ Không chạy được kiểm tra cân đối BCTC: {type(exc).__name__}")
 
     output_rows = []
+    def has_export_text(value):
+        try:
+            if value is None or pd.isna(value):
+                return False
+        except (TypeError, ValueError):
+            pass
+        return str(value).strip().casefold() not in {"", "nan", "none", "null", "n/a", "-", "--"}
+
     for row in work.to_dict("records"):
         value = float(row["Giá trị"])
         if not math.isfinite(value):
@@ -3256,16 +3264,31 @@ def apply_first_principles_cleaning(df):
         if formatted is None:
             continue
         quality = row.get("_audit_status", "Một nguồn")
-        if (row["Mã chứng khoán"], row["Ngày kỳ"]) in warning_periods:
+        row_key = (row["Mã chứng khoán"], row["Loại kỳ"], row["Ngày kỳ"], str(row.get("Phạm vi báo cáo", "")))
+        if "Bảng cân đối" in str(row.get("Loại báo cáo", "")) and row_key in warning_periods:
             quality = "Cần đối chiếu BCTC" if quality == "Đã đối chiếu" else f"{quality}; lệch cân đối"
         item = {col: row.get(col, "") for col in STANDARD_COLUMNS}
         item.update({col: row.get(col, "") for col in DOCUMENT_METADATA_COLUMNS})
         item["Giá trị"] = formatted
         item["Năm"] = int(float(row["Năm"]))
+        profile_name, profile_sector = get_company_profile(str(item.get("Mã chứng khoán", "")))
+        if not has_export_text(item.get("Tên doanh nghiệp")):
+            item["Tên doanh nghiệp"] = profile_name or "Chưa có tên doanh nghiệp"
+        if not has_export_text(item.get("Tên ngành")):
+            item["Tên ngành"] = profile_sector or "Chưa phân loại ngành"
         source_name = str(row.get("_provider") or SOURCE_REGISTRY.get(row.get("_source"), row.get("_source", "UNKNOWN"))).strip()
         item["Nguồn dữ liệu"] = source_name or "Không rõ nguồn · cần xác minh"
-        item["Nguồn đối chiếu"] = str(row.get("_audit_sources", ""))
+        # Empty cross-check cells are ambiguous in exported tables. State clearly
+        # when an independent source was not available; never imply a match.
+        crosscheck_value = row.get("_audit_sources", "")
+        crosscheck_sources = str(crosscheck_value).strip() if has_export_text(crosscheck_value) else ""
+        item["Nguồn đối chiếu"] = crosscheck_sources or "Chưa có nguồn đối chiếu độc lập"
         item["Thời điểm cào UTC"] = str(row.get("_fetched_at", ""))
+        item["Nhãn nguồn nguyên bản"] = str(row.get("_source_label", row.get("_raw_metric_label", "")) or "")
+        item["Mã chỉ tiêu nguồn"] = str(row.get("_source_item_code", row.get("_raw_item_code", "")) or "")
+        item["Kỳ nguồn"] = str(row.get("_source_period", row.get("_raw_period_date", row.get("Ngày kỳ", ""))) or "")
+        item["Nhà cung cấp ghi nhận"] = str(row.get("_source_provider", row.get("_provider", "")) or "")
+        item["URL nguồn"] = str(row.get("_source_url", "") or "")
         if item["Nguồn dữ liệu"] == "Không rõ nguồn · cần xác minh":
             quality = f"{quality}; thiếu nguồn gốc"
         if (str(row.get("_source", "")).strip().upper() == "DAILY"
@@ -3274,11 +3297,50 @@ def apply_first_principles_cleaning(df):
         metric_name = str(item.get("Chỉ tiêu tiếng Việt", "")).strip().lower()
         if metric_name in {"lãi cơ bản trên cổ phiếu", "lãi suy giảm trên cổ phiếu"} and abs(value) > 1_000_000:
             quality = f"{quality}; EPS ngoại lệ >1.000.000 đồng/cp, cần kiểm tra BCTC gốc"
+        report_name = str(item.get("Loại báo cáo", "")).casefold()
+        is_financial_statement = any(token in report_name for token in ("bảng cân đối", "kết quả kinh doanh", "lưu chuyển tiền"))
+        if value == 0 and is_financial_statement and str(row.get("_source", "")).strip().upper() != "DERIVED":
+            quality = f"{quality}; giá trị 0 từ nguồn, cần xác minh BCTC gốc"
         item["Trạng thái kiểm tra"] = quality
-        item["Số nguồn đối chiếu"] = int(row.get("_audit_count", 1))
+        item["Số nguồn đối chiếu"] = int(row.get("_audit_count", 0))
+        status_text = str(quality).casefold()
+        if "lệch" in status_text or "cần đối chiếu" in status_text or "thiếu nguồn gốc" in status_text:
+            item["Mức độ tin cậy"] = "D · cần rà soát"
+        elif "đã đối chiếu" in status_text or "khớp số với bctc gốc" in status_text:
+            item["Mức độ tin cậy"] = "B · đã có đối chiếu"
+        elif str(row.get("_source", "")).upper() == "DERIVED":
+            item["Mức độ tin cậy"] = "E · chỉ số tính toán"
+        else:
+            item["Mức độ tin cậy"] = "C · một nguồn/chưa xác minh"
+        # Do not publish visually blank records. Optional audit/document fields
+        # may be blank when the provider does not expose them, but core fields
+        # and the cross-check cell must always be explicit.
+        if not all(has_export_text(item.get(col, "")) for col in (
+            "Mã chứng khoán", "Tên doanh nghiệp", "Tên ngành", "Loại báo cáo",
+            "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt", "Giá trị",
+            "Nguồn dữ liệu", "Nguồn đối chiếu", "Trạng thái kiểm tra",
+        )):
+            continue
         output_rows.append(item)
     result = pd.DataFrame(output_rows, columns=OUTPUT_COLUMNS)
-    print(f"  [Tầng 5/5] Chốt lưu: {len(result):,} dòng; {result['Nguồn dữ liệu'].nunique() if not result.empty else 0} nguồn/provider.")
+    # Final defensive gate: no empty required text or non-finite/missing value.
+    if not result.empty:
+        required_text = [
+            "Mã chứng khoán", "Tên doanh nghiệp", "Tên ngành", "Loại báo cáo",
+            "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt", "Nguồn dữ liệu",
+            "Nguồn đối chiếu", "Trạng thái kiểm tra",
+        ]
+        for col in required_text:
+            result[col] = result[col].fillna("").astype(str).str.strip()
+        numeric_value = pd.to_numeric(result["Giá trị"], errors="coerce")
+        valid = numeric_value.notna() & np.isfinite(numeric_value)
+        for col in required_text:
+            valid &= ~result[col].str.casefold().isin({"", "nan", "none", "null", "n/a", "-", "--"})
+        removed_final = int((~valid).sum())
+        result = result.loc[valid].copy()
+        if removed_final:
+            print(f"  [Tầng 5/5] 🧹 Cổng xuất loại {removed_final:,} dòng còn thiếu trường bắt buộc.")
+    print(f"  [Tầng 5/5] Chốt lưu: {len(result):,} dòng; {result['Nguồn dữ liệu'].nunique() if not result.empty else 0} nguồn/provider; ô đối chiếu rỗng=0.")
     return result
 
 # ==========================================
@@ -3307,147 +3369,6 @@ def _bounded_ratio(numerator, denominator, *, scale=1.0, abs_limit=None, positiv
         return value
     except (TypeError, ValueError, OverflowError):
         return np.nan
-
-def compute_penman_screening_metrics(df):
-    """Industry-aware annual quality screen; never a Graham/Penman valuation formula.
-
-    Keeps actual fiscal-period dates and never blends different reporting dates.
-    Financial firms do not receive generic operating-cash or debt/equity factors.
-    """
-    if df is None or df.empty:
-        return []
-    try:
-        d = df.copy()
-        required = {"Giá trị", "Chỉ tiêu tiếng Việt", "Loại kỳ", "Mã chứng khoán", "Ngày kỳ", "Năm"}
-        if not required.issubset(d.columns):
-            return []
-        d["Giá trị số"] = pd.to_numeric(d["Giá trị"], errors="coerce")
-        d["Ngày kỳ"] = d["Ngày kỳ"].astype(str).str.strip()
-        d["Năm"] = pd.to_numeric(d["Năm"], errors="coerce")
-        d = d[d["Loại kỳ"].eq("Năm") & np.isfinite(d["Giá trị số"]) & d["Năm"].notna()].copy()
-        if d.empty:
-            return []
-        aliases = {
-            "ni": ("Lợi nhuận sau thuế của chủ sở hữu, tập đoàn", "Lãi/(lỗ) thuần sau thuế", "Lợi nhuận sau thuế TNDN", "LNST của công ty mẹ", "Lợi nhuận sau thuế thu nhập doanh nghiệp", "Lợi nhuận sau thuế"),
-            "eq": ("Vốn chủ sở hữu", "Tổng vốn chủ sở hữu gồm cổ đông không kiểm soát"),
-            "assets": ("Tổng cộng tài sản", "Tổng tài sản"),
-            "rev": ("Doanh thu thuần", "Doanh số thuần", "Doanh thu bán hàng và cung cấp dịch vụ", "Tổng doanh thu"),
-            "cfo": ("Lưu chuyển tiền thuần từ các hoạt động sản xuất kinh doanh", "Lưu chuyển tiền thuần từ hoạt động kinh doanh", "Lưu chuyển tiền thuần từ hoạt động kinh doanh trước thuế thu nhập DN"),
-            "liab": ("Nợ phải trả", "Tổng nợ phải trả"),
-        }
-        present = set(d["Chỉ tiêu tiếng Việt"].dropna().astype(str))
-        labels = {key: next((name for name in candidates if name in present), None) for key, candidates in aliases.items()}
-        p = d.pivot_table(index=["Mã chứng khoán", "Năm", "Ngày kỳ"], columns="Chỉ tiêu tiếng Việt", values="Giá trị số", aggfunc="first")
-        output = []
-        as_of = pd.Timestamp.now().normalize()
-        for (ticker, year, fiscal_date), row in p.iterrows():
-            date = pd.to_datetime(fiscal_date, errors="coerce")
-            if pd.isna(date) or date > as_of or date.year != int(year):
-                continue
-            def val(key):
-                label = labels.get(key)
-                try:
-                    value = float(row[label]) if label else float("nan")
-                    return value if math.isfinite(value) else float("nan")
-                except (TypeError, ValueError, KeyError):
-                    return float("nan")
-            ni, equity, assets, revenue, cfo, liabilities = (val(k) for k in ("ni", "eq", "assets", "rev", "cfo", "liab"))
-            profile = get_industry_profile(ticker)
-            quality_profile = profile["quality_profile"]
-            rules = INDUSTRY_SCREEN_RULES.get(quality_profile, INDUSTRY_SCREEN_RULES["conglomerate"])
-            factors = []
-            if "roe" in rules and math.isfinite(ni) and math.isfinite(equity) and equity > 0:
-                factors.append(("Sinh lời trên vốn chủ", max(0, min(20, ni / equity * 100))))
-            if "roa" in rules and math.isfinite(ni) and math.isfinite(assets) and assets > 0:
-                factors.append(("Sinh lời trên tài sản", max(0, min(20, ni / assets * 200))))
-            if "net_margin" in rules and math.isfinite(ni) and math.isfinite(revenue) and revenue > 0:
-                factors.append(("Biên lợi nhuận ròng", max(0, min(20, ni / revenue * 100))))
-            if "cfo_conversion" in rules and math.isfinite(ni) and ni > 0 and math.isfinite(cfo):
-                factors.append(("Mức xác nhận lợi nhuận bằng CFO", max(0, min(20, cfo / ni * 10))))
-            # Compare revenue only to the nearest prior fiscal period with the same
-            # fiscal year-end month; otherwise growth is unavailable, not guessed.
-            prior = p.loc[(p.index.get_level_values(0) == ticker) &
-                          (p.index.get_level_values(1) == int(year) - 1)]
-            prior_revenue = float("nan")
-            if not prior.empty and labels["rev"]:
-                prior_dates = pd.to_datetime(prior.index.get_level_values(2), errors="coerce")
-                candidates = [(abs(int(x.month) - int(date.month)), x, i) for i, x in enumerate(prior_dates) if not pd.isna(x)]
-                same_month = [entry for entry in candidates if entry[0] == 0]
-                if same_month:
-                    prior_revenue = float(prior.iloc[same_month[-1][2]][labels["rev"]])
-            if "revenue_growth" in rules and math.isfinite(revenue) and revenue > 0 and math.isfinite(prior_revenue) and prior_revenue > 0:
-                growth = revenue / prior_revenue - 1
-                factors.append(("Tăng trưởng doanh thu cùng tháng năm tài chính", max(0, min(20, 10 + growth * 50))))
-            if "income_growth" in rules and labels["ni"]:
-                prior_income = float("nan")
-                if not prior.empty:
-                    prior_dates = pd.to_datetime(prior.index.get_level_values(2), errors="coerce")
-                    matches = [i for i, x in enumerate(prior_dates) if not pd.isna(x) and x.month == date.month]
-                    if matches:
-                        try: prior_income = float(prior.iloc[matches[-1]][labels["ni"]])
-                        except (TypeError, ValueError, KeyError): pass
-                if math.isfinite(ni) and ni > 0 and math.isfinite(prior_income) and prior_income > 0:
-                    factors.append(("Tăng trưởng lợi nhuận cùng tháng năm tài chính", max(0, min(20, 10 + (ni / prior_income - 1) * 50))))
-            if "leverage" in rules and math.isfinite(liabilities) and math.isfinite(equity) and equity > 0:
-                factors.append(("Rủi ro đòn bẩy (sàng lọc)", max(0, min(20, 20 - liabilities / equity * 10))))
-            if len(factors) < 3:
-                continue
-            company, group = get_company_profile(ticker)
-            total = round(sum(value for _, value in factors) / len(factors) * 5, 2)
-            def emit(label, value):
-                output.append({"Mã chứng khoán": ticker, "Tên doanh nghiệp": company, "Tên ngành": group,
-                  "Loại báo cáo": "Sàng lọc chất lượng theo ngành", "Loại kỳ": "Năm", "Năm": int(year),
-                  "Ngày kỳ": date.strftime("%Y-%m-%d"), "Chỉ tiêu tiếng Việt": label, "Giá trị": value})
-            for label, value in factors:
-                emit(label, round(value, 2))
-            emit("Điểm sàng lọc nội bộ (0-100; không phải công thức sách/giá trị nội tại)", total)
-        print(f"  📚 [Graham-Dodd/Penman] {len(output):,} chỉ số sàng lọc; dùng ngày FY thật, quy tắc loại trừ theo ngành.")
-        return output
-    except Exception as exc:
-        print(f"  ⚠️ [Industry screening] {type(exc).__name__}: {exc}")
-        return []
-
-
-def flag_quality_of_earnings(df):
-    """Flag weak cash backing and working-capital build-up; never alter source values."""
-    if df is None or df.empty:
-        return df
-    out = df.copy()
-    if "Trạng thái kiểm tra" not in out.columns:
-        out["Trạng thái kiểm tra"] = ""
-    required = {"Mã chứng khoán", "Loại kỳ", "Năm", "Ngày kỳ", "Chỉ tiêu tiếng Việt", "Giá trị"}
-    if not required.issubset(out.columns):
-        return out
-    annual = out[out["Loại kỳ"].eq("Năm") & out["Loại báo cáo"].astype(str).str.contains("Báo cáo", na=False)].copy()
-    annual["_v"] = pd.to_numeric(annual["Giá trị"], errors="coerce")
-    label = annual["Chỉ tiêu tiếng Việt"].fillna("").astype(str)
-    profit_names = {"Lợi nhuận sau thuế TNDN", "Lãi/(lỗ) thuần sau thuế", "Lợi nhuận sau thuế thu nhập doanh nghiệp", "Lợi nhuận sau thuế", "Lợi nhuận sau thuế của chủ sở hữu, tập đoàn", "Lợi nhuận của Cổ đông của Công ty mẹ"}
-    cfo_names = {"Lưu chuyển tiền thuần từ hoạt động kinh doanh", "Lưu chuyển tiền thuần từ các hoạt động sản xuất kinh doanh", "Lưu chuyển tiền thuần từ hoạt động kinh doanh trước thuế thu nhập DN"}
-    if annual.empty:
-        return out
-    grouped = annual.groupby(["Mã chứng khoán", "Năm", "Ngày kỳ"], sort=False)
-    positive_earnings_negative_cfo = {}
-    for key, group in grouped:
-        ticker = str(key[0]).strip().upper()
-        if get_industry_profile(ticker)["quality_profile"] == "financial":
-            continue
-        names = group["Chỉ tiêu tiếng Việt"].fillna("").astype(str)
-        ni = pd.to_numeric(group.loc[names.isin(profit_names), "_v"], errors="coerce").dropna()
-        cfo = pd.to_numeric(group.loc[names.isin(cfo_names), "_v"], errors="coerce").dropna()
-        if ni.empty or cfo.empty:
-            continue
-        earnings, operating_cash = float(ni.iloc[0]), float(cfo.iloc[0])
-        if earnings > 0 and operating_cash < 0:
-            positive_earnings_negative_cfo[key] = (earnings, operating_cash)
-    for key, (earnings, operating_cash) in positive_earnings_negative_cfo.items():
-        mask = (out["Mã chứng khoán"].astype(str).str.upper().eq(str(key[0]).upper()) &
-                out["Năm"].astype(str).eq(str(key[1])) & out["Ngày kỳ"].astype(str).eq(str(key[2])))
-        note = "Lợi nhuận dương nhưng CFO âm; rà dồn tích, khoản phải thu, tồn kho và vốn lưu động"
-        out.loc[mask, "Trạng thái kiểm tra"] = out.loc[mask, "Trạng thái kiểm tra"].map(lambda x: _append_note(x, note))
-    flagged = len(positive_earnings_negative_cfo)
-    if flagged:
-        print(f"  🔎 [Chất lượng lợi nhuận] {flagged:,} kỳ lợi nhuận dương nhưng CFO âm; gắn cờ, không xóa/sửa số.")
-    return out.drop(columns=["_v"], errors="ignore")
 
 def compute_derived_valuation_metrics(df):
     """Calculate EPS, BVPS, ROE, ROA, margins, P/E, P/B and market cap.
@@ -3524,13 +3445,33 @@ def compute_derived_valuation_metrics(df):
         # unit errors into a web valuation (e.g. market cap or millions treated as VND).
         eps = np.array([_bounded_ratio(income[i], shares[i], abs_limit=1_000_000) for i in range(len(idx))])
         bvps = np.array([_bounded_ratio(equity[i], shares[i], abs_limit=500_000) for i in range(len(idx))])
-        roe = np.array([_bounded_ratio(income[i], equity[i], scale=100, abs_limit=300) for i in range(len(idx))])
-        roa = np.array([_bounded_ratio(income[i], assets[i], scale=100, abs_limit=100) for i in range(len(idx))])
+        # ROE/ROA are annual ratios using average opening/closing balances.
+        # Quarterly statement values can be YTD or standalone depending on the
+        # provider, so skip quarterly ratios instead of silently mixing periods.
+        annual_mask = np.array([str(period_type) == "Năm" for period_type in idx.get_level_values("Loại kỳ")])
+        annual_balance = {}
+        for j, (sym, period_type, _date, year) in enumerate(idx):
+            if str(period_type) == "Năm":
+                annual_balance[(str(sym).upper(), int(year))] = (equity[j], assets[j])
+        avg_equity = np.full(len(idx), np.nan, dtype=float)
+        avg_assets = np.full(len(idx), np.nan, dtype=float)
+        for i, (sym, period_type, _date, year) in enumerate(idx):
+            if not annual_mask[i]:
+                continue
+            opening = annual_balance.get((str(sym).upper(), int(year) - 1))
+            if opening and np.isfinite(opening[0]) and np.isfinite(opening[1]) \
+                    and np.isfinite(equity[i]) and np.isfinite(assets[i]):
+                avg_equity[i] = (opening[0] + equity[i]) / 2.0
+                avg_assets[i] = (opening[1] + assets[i]) / 2.0
+        roe = np.array([_bounded_ratio(income[i], avg_equity[i], scale=100, abs_limit=300)
+                        if annual_mask[i] else np.nan for i in range(len(idx))])
+        roa = np.array([_bounded_ratio(income[i], avg_assets[i], scale=100, abs_limit=100)
+                        if annual_mask[i] else np.nan for i in range(len(idx))])
         net_margin = np.array([_bounded_ratio(income[i], revenue[i], scale=100, abs_limit=500) for i in range(len(idx))])
         gross_margin = np.array([_bounded_ratio(gross_profit[i], revenue[i], scale=100, abs_limit=500) for i in range(len(idx))])
         pe = np.array([_bounded_ratio(price[i], eps[i], abs_limit=200, positive_only=True)
                        if np.isfinite(price[i]) and price[i] > 0 and np.isfinite(eps[i]) and eps[i] > 0 else np.nan
-                       for i in range(len(idx))])
+                       if annual_mask[i] else np.nan for i in range(len(idx))])
         pb = np.array([_bounded_ratio(price[i], bvps[i], abs_limit=100, positive_only=True)
                        if np.isfinite(price[i]) and price[i] > 0 and np.isfinite(bvps[i]) and bvps[i] > 0 else np.nan
                        for i in range(len(idx))])
@@ -3599,11 +3540,10 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.1 (HOSE 120 + EPS CONSISTENCY GATE)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.4 (HOSE 120 + BLANK/ZERO GATE + QUARTER DEDUPE)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
-    print(f"  🏷️ Taxonomy ngành: {len(INDUSTRY_TAXONOMY)}/120 mã | override={INDUSTRY_TAXONOMY_PATH if os.path.isfile(INDUSTRY_TAXONOMY_PATH) else 'built-in'}")
     print("  📡 6 nguồn: " + " | ".join(UPSTREAM_SOURCES))
     print("  🧹 5 tầng: cấu trúc | chuẩn hóa | hợp lệ/độ mới | đối chiếu | provenance/lưu trữ")
 
@@ -3623,6 +3563,13 @@ def main():
             if symbol not in ticker_market_map and symbol not in ALLOWED_INDEX_TICKERS:
                 dropped_outside += 1
                 continue
+            raw_label = str(r.get('_raw_metric_label') or r.get('Chỉ tiêu tiếng Việt') or '')
+            r.setdefault('_raw_metric_label', raw_label)
+            r.setdefault('_raw_item_code', '')
+            r.setdefault('_raw_period_date', str(r.get('Ngày kỳ', '') or ''))
+            r.setdefault('_source_url', '')
+            year_value = pd.to_numeric(pd.Series([r.get('Năm')]), errors='coerce').iloc[0]
+            r['Năm'] = str(int(year_value)) if pd.notna(year_value) else ''
             lab = force_vietnamese_label(r.get('Chỉ tiêu tiếng Việt'), r.get('Loại báo cáo'))
             if lab is None:
                 dropped += 1
@@ -3734,12 +3681,20 @@ def main():
             with ThreadPoolExecutor(max_workers=5) as executor:
                 futures = {}
                 for s in missing_price_shares:
-                    futures[executor.submit(fetch_vndirect_fallback, s)] = s
-                    futures[executor.submit(fetch_vps_fallback, s)] = s
+                    futures[executor.submit(fetch_vndirect_fallback, s)] = (s, 'VNDIRECT')
+                    futures[executor.submit(fetch_vps_fallback, s)] = (s, 'VPS')
                 for future in as_completed(futures):
                     try:
                         res = future.result()
-                        if res: _accumulate(res, 'VNDIRECT')
+                        symbol, source_name = futures[future]
+                        if res:
+                            for record in res:
+                                record.setdefault('_source_url', (
+                                    f"https://bgapidatafeed.vps.com.vn/getliststockdata/{symbol}"
+                                    if source_name == 'VPS' else
+                                    f"https://api-finfo.vndirect.com.vn/v4/stock_prices|company_statistics?code={symbol}"
+                                ))
+                            _accumulate(res, source_name)
                     except Exception: pass
 
     df_check = pd.DataFrame(all_master_records)
@@ -3753,6 +3708,18 @@ def main():
     supabase_df = load_data_from_supabase()
     if not supabase_df.empty:
         _accumulate(supabase_df.to_dict('records'), 'SUPABASE_HIGH' if SUPABASE_PRIORITY == 'high' else 'SUPABASE')
+
+    # Community files are inert until a maintainer reviews them and moves them
+    # from inbox/ to approved/. They still pass all existing cleaning and audit.
+    print("\n🤝 BƯỚC 5.6: Nạp đóng góp cộng đồng đã duyệt...")
+    approved_community_rows = load_approved_contributions(
+        'community_submissions/approved', set(ticker_market_map.keys())
+    )
+    if approved_community_rows:
+        print(f"  ✅ Nạp {len(approved_community_rows):,} dòng đã duyệt; nguồn vẫn được gắn là đóng góp cộng đồng.")
+        _accumulate(approved_community_rows, 'COMMUNITY')
+    else:
+        print("  ℹ️ Không có CSV cộng đồng đã duyệt.")
 
     # BƯỚC 6
     df_master = pd.DataFrame(all_master_records)
@@ -3781,22 +3748,19 @@ def main():
         if stale_derived.any():
             print(f"  🧹 [Audit] Loại {int(stale_derived.sum()):,} chỉ số FINEX cũ để tính lại theo đúng kỳ.")
             df_clean = df_clean.loc[~stale_derived].copy()
-        stale_screen = df_clean["Loại báo cáo"].eq("Sàng lọc chất lượng Penman")
-        if stale_screen.any():
-            print(f"  🧹 [Audit] Loại {int(stale_screen.sum()):,} điểm sàng lọc cũ để tính lại theo ngày năm tài chính thật.")
-            df_clean = df_clean.loc[~stale_screen].copy()
 
     # BƯỚC 6.6: tính các chỉ số dẫn xuất; thiếu giá/SLCP đúng kỳ thì không tính P/E/P/B/vốn hóa.
     if not df_clean.empty:
         derived = compute_derived_valuation_metrics(df_clean)
-        derived.extend(compute_penman_screening_metrics(df_clean))
         if derived:
             df_der = pd.DataFrame(derived)[STANDARD_COLUMNS]
             df_der["Nguồn dữ liệu"] = SOURCE_REGISTRY["DERIVED"]
-            df_der["Nguồn đối chiếu"] = ""
+            df_der["Nguồn đối chiếu"] = "Không áp dụng · chỉ số do FINEX tính"
             df_der["Thời điểm cào UTC"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
             df_der["Trạng thái kiểm tra"] = "Giá trị dẫn xuất · kiểm tra công thức"
             df_der["Số nguồn đối chiếu"] = 0
+            df_der["Nhà cung cấp ghi nhận"] = SOURCE_REGISTRY["DERIVED"]
+            df_der["Mức độ tin cậy"] = "E · chỉ số tính toán"
             df_all = pd.concat([df_clean.reindex(columns=OUTPUT_COLUMNS), df_der.reindex(columns=OUTPUT_COLUMNS)], ignore_index=True)
             # Dữ liệu nguồn đứng trước; chỉ số dẫn xuất chỉ bù khóa còn thiếu.
             df_all = df_all.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='first')
@@ -3818,7 +3782,6 @@ def main():
         df_clean = reconcile_with_official_filings(df_clean)
         # Chỉ gắn cờ EPS lệch mạnh so với LNST/số cổ phiếu cùng kỳ; không ghi đè số nguồn.
         df_clean = flag_eps_unit_mismatches(df_clean)
-        df_clean = flag_quality_of_earnings(df_clean)
         unique_key = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
         duplicate_rows = int(df_clean.duplicated(subset=unique_key, keep=False).sum())
         if duplicate_rows:
@@ -3829,6 +3792,9 @@ def main():
         missing_status = df_clean['Trạng thái kiểm tra'].fillna('').astype(str).str.strip().eq('').sum()
         if missing_status:
             raise RuntimeError(f"Chặn xuất dữ liệu: còn {int(missing_status):,} dòng thiếu trạng thái kiểm tra.")
+        missing_crosscheck = df_clean['Nguồn đối chiếu'].fillna('').astype(str).str.strip().eq('').sum()
+        if missing_crosscheck:
+            raise RuntimeError(f"Chặn xuất dữ liệu: còn {int(missing_crosscheck):,} dòng có ô đối chiếu rỗng.")
         unknown_source = df_clean['Nguồn dữ liệu'].astype(str).str.contains(
             'không rõ nguồn|chưa xác minh', case=False, regex=True, na=False
         )
@@ -3871,9 +3837,6 @@ def main():
             f"Từ chối ghi dữ liệu: cột Giá trị có {int(invalid_values.sum())} ô không phải số hữu hạn."
         )
     df_store['Giá trị'] = value_num.astype('float64')
-    # Float64 is convenient for analysis but cannot represent every integer above
-    # 2^53. Store the exact source-derived decimal text alongside the numeric field.
-    df_store['Giá trị gốc chính xác'] = exact_csv_values.astype('string').fillna('')
 
     year_num = pd.to_numeric(df_store['Năm'], errors='coerce')
     if year_num.isna().any():
@@ -3890,7 +3853,7 @@ def main():
             df_store[column] = df_store[column].fillna('').astype(str)
 
     # CSV duy trì dạng số gọn cho người đọc; Parquet lưu số thực để app/analytics dùng trực tiếp.
-    df_csv = df_store.drop(columns=['Giá trị gốc chính xác'], errors='ignore').copy()
+    df_csv = df_store.copy()
     df_csv['Giá trị'] = exact_csv_values
 
     csv_tmp = csv_path + '.tmp'
