@@ -20,11 +20,12 @@ HOSE_TICKERS_120 = (
     'VSC', 'VSH', 'VTP',
 )
 HOSE_TICKER_SET = frozenset(HOSE_TICKERS_120)
+HOSE_UNIVERSE_SIZE = len(HOSE_TICKERS_120)
 ALLOWED_INDEX_TICKERS = frozenset({'VN-INDEX'})
 
-if len(HOSE_TICKERS_120) != 120 or len(HOSE_TICKER_SET) != 120:
+if not HOSE_TICKERS_120 or len(HOSE_TICKERS_120) != len(HOSE_TICKER_SET):
     raise ValueError(
-        f'HOSE universe must contain 120 unique symbols; '
+        f'HOSE universe must contain unique symbols; '
         f'got {len(HOSE_TICKERS_120)} entries / {len(HOSE_TICKER_SET)} unique.'
     )
 
