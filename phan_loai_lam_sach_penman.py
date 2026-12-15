@@ -21,7 +21,7 @@ import pandas as pd
 MODULE_DIR = Path(__file__).resolve().parent
 DEFAULT_MAPPING = MODULE_DIR / "config" / "account_mapping.csv"
 DEFAULT_SQLITE = MODULE_DIR / "data" / "finex_penman_clean.sqlite3"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 COLUMN_ALIASES = {
     "Mã chứng khoán": ("Mã chứng khoán", "ticker", "symbol", "Mã"),
@@ -140,8 +140,9 @@ def clean_and_classify(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run five deterministic cleaning/classification tiers.
 
-    Returns (clean_rows, audit_log). Invalid/missing rows are logged and omitted;
-    conflicting source rows are retained and flagged, never silently overwritten.
+    Returns (clean_rows, audit_log). Invalid/missing rows and exact repeated
+    observations are logged and omitted; conflicting values remain visible and
+    are flagged for review rather than silently treated as equal.
     """
     if not isinstance(source, pd.DataFrame):
         raise TypeError("source phải là pandas.DataFrame")
@@ -250,7 +251,18 @@ def clean_and_classify(
            "Ngân hàng/chứng khoán/bảo hiểm được chặn khỏi mô hình công nghiệp tổng quát.")
 
     # Tier 5 — keys, duplicates and comparability warnings; never discard source conflicts.
-    key_cols = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
+    key_cols = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Năm", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
+    key_cols.extend(col for col in (
+        "Phạm vi báo cáo", "Chế độ kế toán", "Đơn vị tiền tệ", "Đơn vị chuẩn",
+        "Cơ sở kỳ", "Ngày bắt đầu kỳ", "Tình trạng điều chỉnh",
+    ) if col in frame.columns)
+    exact_key_cols = key_cols + [c for c in ("Nguồn dữ liệu", "Giá trị") if c in frame.columns]
+    exact_duplicate_mask = frame.duplicated(subset=exact_key_cols, keep="first")
+    exact_duplicates_removed = int(exact_duplicate_mask.sum())
+    if exact_duplicates_removed:
+        frame = frame.loc[~exact_duplicate_mask].copy()
+    record(5, "DROP_EXACT_DUPLICATE_OBSERVATIONS", exact_duplicates_removed,
+           "Bỏ các bản ghi trùng cùng mã/kỳ/phạm vi/đơn vị/nguồn/giá trị; khác nguồn hoặc khác giá trị không bị coi là trùng chính xác.")
     identity_cols = key_cols + ["Nguồn dữ liệu", "Giá trị"]
     if "source_document" in frame.columns:
         identity_cols.append("source_document")
@@ -270,8 +282,8 @@ def clean_and_classify(
         frame["Lý do chặn Penman"] = ""
         frame.loc[~present, "Lý do chặn Penman"] = "Thiếu phạm vi/chế độ kế toán/tiền tệ/đơn vị gốc"
     frame["Phiên bản mô-đun làm sạch"] = VERSION
-    record(5, "FLAG_DUPLICATES_AND_PENMAN_READINESS", int(dup.sum()),
-           "Không gộp dòng khác nguồn/khác giá trị; cảnh báo metadata thiếu và giữ dữ liệu nguồn để kiểm tra.")
+    record(5, "FLAG_CONFLICTS_AND_PENMAN_READINESS", int(dup.sum()),
+           "Gắn cờ nhiều giá trị/nguồn trên cùng khóa nghiệp vụ; không xóa xung đột và không xem thiếu metadata là đã đối chiếu.")
     record(5, "OUTPUT_ROWS", len(frame), "Số dòng sạch sau 5 tầng; giá trị nguồn không bị thay bằng ước tính.")
     return frame.reset_index(drop=True), pd.DataFrame(audit)
 
