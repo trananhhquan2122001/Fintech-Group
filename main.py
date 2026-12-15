@@ -1,6 +1,10 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v25.8 (HOSE MODULE + DROP EMPTY/ZERO BCTC ROWS)
+FINEX VN STOCK DATABASE CRAWLER - v25.9 (SCOPE-AWARE DEDUP + SOURCE RECONCILIATION)
 ================================================================================
+Changelog v25.9:
+  ✅ Khử trùng theo mã/chỉ tiêu/kỳ kèm phạm vi, chuẩn kế toán và đơn vị; không xóa nhầm số liệu khác cơ sở.
+  ✅ Đối chiếu giá trị giữa nguồn độc lập trước khi chọn bản ưu tiên; xung đột thiếu metadata được gắn cờ.
+  ✅ Loại bản ghi trùng chính xác và ghi số lượng đã gộp; cổng cuối chặn trùng nghiệp vụ còn sót.
 Changelog v25.7:
   ✅ Bỏ dòng BCTC giá trị 0 theo yêu cầu hiển thị; lọc ngay lúc cào và ở cổng làm sạch cuối.
   ✅ Loại ô trống/dấu gạch/giá trị không phải số; không tự biến giá trị thiếu thành 0.
@@ -2897,6 +2901,47 @@ def _add_source(records, source_name, priority=None):
         r['_fetched_at'] = str(fetched_value)
     return records
 
+
+_BUSINESS_IDENTITY_COLUMNS = (
+    'Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ',
+    'Chỉ tiêu tiếng Việt',
+)
+_REPORT_BASIS_COLUMNS = (
+    'Phạm vi báo cáo', 'Chế độ kế toán', 'Đơn vị tiền tệ', 'Đơn vị chuẩn',
+    'Cơ sở kỳ', 'Ngày bắt đầu kỳ', 'Tình trạng điều chỉnh',
+)
+
+
+def _business_duplicate_mask(frame):
+    """Match the same reported fact without conflating scopes or accounting bases."""
+    if frame is None:
+        return pd.Series(dtype=bool)
+    if frame.empty:
+        return pd.Series(False, index=frame.index)
+    columns = [c for c in _BUSINESS_IDENTITY_COLUMNS + _REPORT_BASIS_COLUMNS if c in frame.columns]
+    normalized = pd.DataFrame(index=frame.index)
+    for position, column in enumerate(columns):
+        values = frame[column].fillna('').astype(str).str.replace(r'\s+', ' ', regex=True).str.strip().str.casefold()
+        values = values.replace({'nan': '', 'none': '', 'null': '', 'n/a': '', 'na': '', '--': '', '-': ''})
+        if column == 'Phạm vi báo cáo':
+            values = values.replace({'consolidated': 'hợp nhất', 'separate': 'riêng lẻ'})
+        normalized[f'key_{position}'] = values
+    return normalized.duplicated(keep='first')
+
+
+def _drop_business_duplicates(frame):
+    """Drop repeated business facts after priority sorting; return removed count."""
+    if frame is None or frame.empty:
+        return frame, 0
+    work = frame.copy()
+    if '_priority' in work.columns:
+        sort_columns = ['_priority'] + (['_fetched_at'] if '_fetched_at' in work.columns else [])
+        ascending = [True] + ([False] if '_fetched_at' in work.columns else [])
+        work = work.sort_values(sort_columns, ascending=ascending, kind='stable')
+    duplicate_mask = _business_duplicate_mask(work)
+    removed = int(duplicate_mask.sum())
+    return work.loc[~duplicate_mask].copy(), removed
+
 def apply_first_principles_cleaning_legacy(df):
     print("\n🧹 BƯỚC 6: 5 TẦNG CLEANING...")
     if df is None or df.empty:
@@ -2936,10 +2981,8 @@ def apply_first_principles_cleaning_legacy(df):
         df.loc[mask, 'Ngày kỳ'] = s.str[:4] + '-Q' + ((s.str[5:7].astype(int) - 1) // 3 + 1).astype(str)
         print(f"  [Tầng 2.5] Chuẩn hoá {int(mask.sum()):,} nhãn quý về 'YYYY-Qn'.")
 
-    if '_priority' in df.columns:
-        df = df.sort_values('_priority', kind='stable')
-    df = df.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='first')
-    print(f"  [Tầng 3] Deduplication. Còn {len(df):,} dòng.")
+    df, removed_duplicates = _drop_business_duplicates(df)
+    print(f"  [Tầng 3] Deduplication theo mã/kỳ/phạm vi/đơn vị: bỏ {removed_duplicates:,}; còn {len(df):,} dòng.")
 
     print("  [Tầng 4] Kiểm tra Cân đối kế toán (Chỉ cảnh báo)...")
     bctc_df = df[df['Loại báo cáo'].astype(str).str.contains('Bảng cân đối', na=False)]
@@ -3108,6 +3151,7 @@ def apply_first_principles_cleaning(df):
     work["_audit_group_id"] = work.groupby(keys, dropna=False, sort=False).ngroup()
     group_sizes = work.groupby("_audit_group_id", sort=False).size()
     duplicate_group_ids = set(group_sizes[group_sizes.gt(1)].index.tolist())
+    duplicate_rows_removed = int((group_sizes[group_sizes.gt(1)] - 1).sum())
     winner_rows = work.drop_duplicates("_audit_group_id", keep="first").copy()
     winner_rows["_audit_sources"] = ""
     winner_rows["_audit_count"] = 0
@@ -3154,13 +3198,36 @@ def apply_first_principles_cleaning(df):
             center = float(np.median(source_values.values))
             spread = (float(source_values.max()) - float(source_values.min())) / max(abs(center), 1.0)
         recorded_provider_count = int(independent["_provider"].nunique()) if not independent.empty else 0
-        status = ("Cần đối chiếu: cùng nguồn có số liệu mâu thuẫn" if provider_inconsistent
+        # Even when scope/unit metadata is incomplete, detect differing numbers
+        # across providers and flag the chosen representative instead of hiding it.
+        raw_provider_values = pd.to_numeric(independent["Giá trị"], errors="coerce") if not independent.empty else pd.Series(dtype=float)
+        raw_by_provider = independent.assign(_numeric_value=raw_provider_values).dropna(subset=["_numeric_value"]).groupby("_provider", sort=False)["_numeric_value"].median() if not independent.empty else pd.Series(dtype=float)
+        raw_cross_provider_conflict = False
+        raw_within_provider_conflict = False
+        if not independent.empty:
+            for _, raw_provider_rows in independent.assign(_numeric_value=raw_provider_values).dropna(subset=["_numeric_value"]).groupby("_provider", sort=False):
+                raw_numbers = raw_provider_rows["_numeric_value"]
+                if len(raw_numbers) > 1:
+                    provider_center = float(np.median(raw_numbers.values))
+                    provider_spread = (float(raw_numbers.max()) - float(raw_numbers.min())) / max(abs(provider_center), 1.0)
+                    if provider_spread > CROSS_SOURCE_RELATIVE_TOLERANCE:
+                        raw_within_provider_conflict = True
+                        break
+        if raw_by_provider.size > 1:
+            raw_center = float(np.median(raw_by_provider.values))
+            raw_spread = (float(raw_by_provider.max()) - float(raw_by_provider.min())) / max(abs(raw_center), 1.0)
+            raw_cross_provider_conflict = raw_spread > CROSS_SOURCE_RELATIVE_TOLERANCE
+        status = ("Cần đối chiếu: cùng nguồn có nhiều giá trị nhưng metadata thiếu/khác" if raw_within_provider_conflict and meta_signature_count != 1
+                  else "Cần đối chiếu: các nguồn có số khác nhau nhưng metadata thiếu/khác" if raw_cross_provider_conflict and meta_signature_count != 1
+                  else "Cần đối chiếu: cùng nguồn có số liệu mâu thuẫn" if provider_inconsistent
                   else "Cần đối chiếu" if spread > CROSS_SOURCE_RELATIVE_TOLERANCE
                   else "Đã đối chiếu độc lập" if source_count > 1
                   else "Một nguồn độc lập" if source_count == 1
                   else "Chưa đối chiếu: thiếu metadata tương thích" if recorded_provider_count > 1
                   else "Chưa đối chiếu độc lập")
         source_names = " | ".join(str(x) for x in source_values.index.tolist())
+        if not source_names and not raw_by_provider.empty:
+            source_names = " | ".join(str(x) for x in raw_by_provider.index.tolist())
         audit_by_group[group_id] = {
             "_audit_sources": source_names,
             "_audit_count": source_count,
@@ -3178,7 +3245,7 @@ def apply_first_principles_cleaning(df):
         winner_rows = winner_rows.reset_index(drop=True)
     work = winner_rows
     conflicts = int(work["_audit_status"].astype(str).str.startswith("Cần đối chiếu").sum())
-    print(f"  [Tầng 4/5] Đối chiếu nguồn: {len(work):,} chỉ tiêu; {conflicts:,} lệch quá ngưỡng.")
+    print(f"  [Tầng 4/5] Đối chiếu nguồn: gộp {duplicate_rows_removed:,} bản ghi cùng khóa nghiệp vụ; còn {len(work):,}; {conflicts:,} nhóm cần rà vì lệch số.")
 
     # Tier 5: balance-sheet consistency, format and persist per-row provenance.
     warning_periods = set()
@@ -3528,7 +3595,7 @@ def run_penman_cleaning_module(df):
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.7 (HOSE 120 + BLANK/ZERO BCTC GATE + QUARTER DEDUPE)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.9 (120 HOSE + SCOPE-AWARE DEDUP + SOURCE RECONCILIATION)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
@@ -3763,8 +3830,11 @@ def main():
         df_clean = df_clean[df_clean['Mã chứng khoán'].isin(allowed_output)].copy()
         print(f"  [Cổng mã cuối] Giữ {len(df_clean):,}/{before_ticker_gate:,} dòng thuộc danh mục HOSE hiện tại và VN-INDEX.")
         df_clean, n_sweep = sweep_labels(df_clean)
-        df_clean = df_clean.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='first')
-        print(f"  [Cổng cuối] Quét lại {len(df_clean):,} nhãn: loại thêm {n_sweep} nhãn Anh/rác sót.")
+        df_clean, n_duplicate_business = _drop_business_duplicates(df_clean)
+        print(
+            f"  [Cổng cuối] Quét lại nhãn: loại {n_sweep:,} nhãn Anh/rác và "
+            f"{n_duplicate_business:,} dòng trùng cùng mã/kỳ/phạm vi/đơn vị; còn {len(df_clean):,}."
+        )
         # Đối chiếu BCTC với PDF gốc online theo ticker/kỳ/loại báo cáo trong manifest.
         # Không tìm thấy URL hoặc không đọc được tài liệu sẽ được ghi là chưa xác minh.
         df_clean = reconcile_with_official_filings(df_clean)
@@ -3783,10 +3853,11 @@ def main():
             normalized_export_values = normalized_export_values.loc[has_numeric_value]
             print(f"  [Tầng 5/5] 🧹 Loại {removed_no_value:,} dòng không có giá trị số trước khi xuất.")
         df_clean["Giá trị"] = normalized_export_values
-        unique_key = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
-        duplicate_rows = int(df_clean.duplicated(subset=unique_key, keep=False).sum())
+        duplicate_rows = int(_business_duplicate_mask(df_clean).sum())
         if duplicate_rows:
-            raise RuntimeError(f"Chặn xuất dữ liệu: còn {duplicate_rows:,} dòng trùng sau chuẩn hóa kỳ và nhãn.")
+            raise RuntimeError(
+                f"Chặn xuất dữ liệu: còn {duplicate_rows:,} dòng trùng cùng mã/kỳ/phạm vi/đơn vị sau chuẩn hóa."
+            )
         missing_source = df_clean['Nguồn dữ liệu'].fillna('').astype(str).str.strip().eq('').sum()
         if missing_source:
             raise RuntimeError(f"Chặn xuất dữ liệu: còn {int(missing_source):,} dòng thiếu nguồn dữ liệu.")
