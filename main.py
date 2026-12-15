@@ -87,6 +87,11 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib.parse import urlparse
 from community_data import load_approved_contributions
+from phan_loai_nganh_hose import (
+    HOSE_TICKERS_120, HOSE_TICKER_SET, ALLOWED_INDEX_TICKERS,
+    load_120_hose_tickers, get_company_profile, classify_dataframe,
+)
+from kiem_tra_du_lieu_dau_vao import validate_input_dataframe
 
 # --- Bộ đối chiếu BCTC gốc gộp trong main.py để chạy độc lập ---
 MANIFEST_DEFAULT = os.environ.get(
@@ -1216,6 +1221,7 @@ def _normalize_to_standard(df, fill_company=True):
     df.loc[missing_date & annual_year.notna(), 'Ngày kỳ'] = annual_year[missing_date & annual_year.notna()].astype(int).astype(str) + '-12-31'
     # Preserve existing provenance when reusing the FINEX mirror or Supabase.
     metadata = [c for c in PROVENANCE_COLUMNS if c in df.columns]
+    df = classify_dataframe(df)
     return df[STANDARD_COLUMNS + metadata + DOCUMENT_METADATA_COLUMNS].copy()
 
 @cached(ttl=600)
@@ -1433,81 +1439,6 @@ def load_daily_stock_data():
         except Exception: pass
     try: return pd.read_csv(HF_DATA_URL)
     except Exception: return pd.DataFrame()
-
-# ==========================================
-# 3. DANH SÁCH DUY NHẤT 120 MÃ HOSE — KHỚP VỚI APP
-# ==========================================
-HOSE_TICKERS_120 = (
-        'ACB', 'AGR', 'ANV', 'BAF', 'BCM', 'BFC', 'BID', 'BMI', 'BMP', 'BSI',
-        'BSR', 'BVH', 'BWE', 'CII', 'CMG', 'CTD', 'CTG', 'CTI', 'CTR', 'CTS',
-        'DBC', 'DCM', 'DGC', 'DGW', 'DHC', 'DIG', 'DPM', 'DPR', 'DSE',
-        'DXG', 'EIB', 'EVF', 'FPT', 'FRT', 'FTS', 'GAS', 'GEE', 'GEX',
-        'GMD', 'GVR', 'HAG', 'HCM', 'HDB', 'HDC', 'HDG', 'HHV', 'HPG', 'HSG',
-        'HT1', 'HVN', 'IJC', 'KBC', 'KDC', 'KDH', 'LPB', 'LSS', 'MBB', 'MCH',
-        'MSB', 'MSN', 'MWG', 'NAB', 'NKG', 'NLG', 'NT2', 'NVL', 'OCB', 'PAN',
-        'PC1', 'PDR', 'PET', 'PHR', 'PLX', 'POW', 'PVD', 'PVT', 'REE',
-        'SAB', 'SBA', 'SBT', 'SHB', 'SIP', 'SJD', 'SJS', 'SSB', 'SSI', 'STB',
-        'SZC', 'TAL', 'TCB', 'TCH', 'TCM', 'TCX', 'TDC', 'TDM', 'TMP', 'TPB',
-        'TTA', 'TV2', 'VCB', 'VCG', 'VCI', 'VCK', 'VGC', 'VHC', 'VHM', 'VIB',
-        'VIC', 'VIX', 'VJC', 'VND', 'VNM', 'VPB', 'VPI', 'VPL', 'VPX', 'VRE',
-        'VSC', 'VSH', 'VTP'
-)
-HOSE_TICKER_SET = frozenset(HOSE_TICKERS_120)
-ALLOWED_INDEX_TICKERS = frozenset({"VN-INDEX"})
-
-if len(HOSE_TICKERS_120) != 120 or len(HOSE_TICKER_SET) != 120:
-    raise ValueError(
-        f"Universe HOSE cần đúng 120 mã duy nhất; nhận {len(HOSE_TICKERS_120)} / {len(HOSE_TICKER_SET)}"
-    )
-
-
-def load_120_hose_tickers():
-    """Danh mục nguồn duy nhất: 120 mã HOSE, không chứa HNX/UPCoM."""
-    return {ticker: "HOSE" for ticker in HOSE_TICKERS_120}
-
-
-def get_company_profile(symbol):
-    symbol = str(symbol or "").strip().upper()
-    if symbol not in HOSE_TICKER_SET:
-        return symbol or "N/A", "Khác"
-    tech_list = ["FPT", "CMG", "CTR"]
-    bank_list = ["ACB", "BID", "CTG", "EIB", "HDB", "LPB", "MBB", "MSB", "NAB", "OCB", "SSB", "SHB", "STB", "TCB", "TPB", "VCB", "VIB", "VPB"]
-    securities_list = ["AGR", "BSI", "CTS", "DSE", "FTS", "HCM", "SSI", "VCI", "VCK", "VIX", "VND", "TCX", "VPX"]
-    insurance_list = ["BMI", "BVH"]
-    realestate_list = ["BCM", "DIG", "DXG", "HDC", "HDG", "IJC", "KBC", "KDH", "NLG", "NVL", "PDR", "SIP", "SJS", "SZC", "TAL", "TCH", "TDC", "VHM", "VIC", "VPI", "VPL", "VRE"]
-    construction_list = ["CII", "CTD", "CTI", "HHV", "PC1", "VCG"]
-    retail_list = ["DGW", "FRT", "MWG", "PET"]
-    energy_list = ["BSR", "GAS", "NT2", "PLX", "POW", "PVD", "PVT", "REE", "SBA", "SJD", "TTA", "TV2", "TMP", "VSH", "BWE", "TDM"]
-    materials_list = ["BFC", "BMP", "DGC", "DHC", "DCM", "DPM", "DPR", "GVR", "HPG", "HSG", "HT1", "NKG", "PHR", "TCM", "VGC"]
-    food_agri_list = ["ANV", "BAF", "DBC", "HAG", "KDC", "LSS", "MCH", "MSN", "PAN", "SAB", "SBT", "VHC", "VNM"]
-    transport_list = ["GMD", "HVN", "VJC", "VSC", "VTP"]
-    industrial_list = ["GEE", "GEX"]
-
-    if symbol in tech_list: sector = "Công nghệ thông tin & Hạ tầng số"
-    elif symbol in bank_list: sector = "Ngân hàng"
-    elif symbol in securities_list: sector = "Dịch vụ tài chính & Chứng khoán"
-    elif symbol in insurance_list: sector = "Bảo hiểm"
-    elif symbol == "EVF": sector = "Dịch vụ tài chính khác"
-    elif symbol in realestate_list: sector = "Bất động sản & Khu công nghiệp"
-    elif symbol in construction_list: sector = "Xây dựng & Hạ tầng"
-    elif symbol in retail_list: sector = "Bán lẻ & Phân phối"
-    elif symbol in energy_list: sector = "Năng lượng & Tiện ích"
-    elif symbol in materials_list: sector = "Vật liệu & Hóa chất"
-    elif symbol in food_agri_list: sector = "Nông nghiệp & Thực phẩm"
-    elif symbol in transport_list: sector = "Vận tải & Logistics"
-    elif symbol in industrial_list: sector = "Công nghiệp đa ngành"
-    else: sector = "Công nghiệp khác · cần xác minh"
-
-    company_names = {
-        "ACB": "Ngân hàng TMCP Á Châu",
-        "DHC": "CTCP Đông Hải Bến Tre",
-        "DPR": "CTCP Cao su Đồng Phú",
-        "TCM": "CTCP Dệt may - Đầu tư - Thương mại Thành Công",
-        "TV2": "CTCP Tư vấn Xây dựng Điện 2",
-    }
-    # Giữ danh bạ tên doanh nghiệp khớp tuyệt đối với universe 120 mã.
-    company_names = {ticker: name for ticker, name in company_names.items() if ticker in HOSE_TICKER_SET}
-    return company_names.get(symbol, f"Tên doanh nghiệp cần xác minh · {symbol}"), sector
 
 # ==========================================
 # 4. TRANSLATION MAP (GIỮ NGUYÊN 100% + BỔ SUNG ~170 KEY)
@@ -3063,54 +2994,16 @@ def apply_first_principles_cleaning(df):
             work[col] = default
     before = len(work)
 
-    # Tier 1: schema, ticker allowlist, required labels, numeric/finite values.
-    work["Mã chứng khoán"] = work["Mã chứng khoán"].fillna("").astype(str).str.strip().str.upper()
-    work["Chỉ tiêu tiếng Việt"] = work["Chỉ tiêu tiếng Việt"].fillna("").astype(str).str.strip()
-    for col in ("Loại báo cáo", "Loại kỳ", "Ngày kỳ"):
-        work[col] = work[col].fillna("").astype(str).str.strip()
-    # Normalize at the ingestion boundary. Missing markers are rejected before
-    # pandas conversion so they can never be confused with an actual source 0.
-    # Keep the exact decimal text separately for lossless CSV output.
-    raw_values = work["Giá trị"].copy()
-    normalized_values = raw_values.map(format_value)
-    work["_value_exact"] = normalized_values.map(exact_numeric_text)
-    work["Giá trị"] = pd.to_numeric(
-        normalized_values.map(lambda value: str(value) if value is not None else np.nan),
-        errors="coerce",
+    # Tier 1 is maintained in its own module so the same ingestion rules can
+    # be reused by scheduled jobs and future community-data tooling.
+    work, input_audit = validate_input_dataframe(
+        work,
+        standard_columns=STANDARD_COLUMNS,
+        document_metadata_columns=DOCUMENT_METADATA_COLUMNS,
+        allowed_symbols=HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS,
+        format_value=format_value,
+        exact_numeric_text=exact_numeric_text,
     )
-    placeholder_tokens = {"", "nan", "none", "null", "n/a", "na", "n.a.", "-", "--", "—", "–", "−", "undefined", "not available", "not reported"}
-    core_text_cols = ["Mã chứng khoán", "Loại báo cáo", "Loại kỳ", "Ngày kỳ", "Chỉ tiêu tiếng Việt"]
-    missing_core = pd.Series(False, index=work.index)
-    for col in core_text_cols:
-        missing_core |= work[col].astype(str).str.strip().str.casefold().isin(placeholder_tokens)
-    numeric_valid = (
-        work["_value_exact"].notna()
-        & work["Giá trị"].notna()
-        & np.isfinite(work["Giá trị"])
-    )
-    is_statement_row = work["Loại báo cáo"].astype(str).str.casefold().str.contains(
-        r"bảng cân đối|kết quả kinh doanh|lưu chuyển tiền", regex=True, na=False
-    )
-    zero_statement_rows = work["Giá trị"].eq(0) & is_statement_row
-    zero_valid_rows = int((work["Giá trị"].eq(0) & ~zero_statement_rows & ~missing_core & work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS) & numeric_valid).sum())
-    zero_placeholder_rows = int((work["Giá trị"].eq(0) & missing_core).sum())
-    valid_rows = (
-        work["Mã chứng khoán"].isin(HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS)
-        & ~missing_core
-        & numeric_valid
-        & ~zero_statement_rows
-    )
-    removed_blank_or_invalid = int((~valid_rows).sum())
-    work = work.loc[valid_rows].copy()
-    if zero_placeholder_rows:
-        print(f"  [Tầng 1/5] 🧹 Loại {zero_placeholder_rows:,} dòng 0 thiếu khóa/nhãn (placeholder).")
-    if zero_statement_rows.any():
-        print(f"  [Tầng 1/5] 🧹 Loại {int(zero_statement_rows.sum()):,} dòng BCTC giá trị 0 theo yêu cầu xuất dữ liệu.")
-    if zero_valid_rows:
-        print(f"  [Tầng 1/5] ℹ️ Giữ {zero_valid_rows:,} số 0 ngoài BCTC.")
-    if removed_blank_or_invalid:
-        print(f"  [Tầng 1/5] 🧹 Loại {removed_blank_or_invalid:,} dòng thiếu khóa/nhãn hoặc giá trị không hợp lệ.")
-    print(f"  [Tầng 1/5] Cấu trúc + danh mục + nhãn bắt buộc + số hữu hạn: {len(work):,}/{before:,} dòng; mọi dòng thiếu số đã bị loại.")
     if work.empty:
         return empty
 
@@ -3595,7 +3488,7 @@ def _cleanup_temp_files():
 def main():
     global _ALL_RECORDS_GLOBAL
     print("=" * 62)
-    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.4 (HOSE 120 + BLANK/ZERO GATE + QUARTER DEDUPE)")
+    print("🚀 FINEX VN STOCK DATABASE CRAWLER — v25.7 (HOSE 120 + BLANK/ZERO BCTC GATE + QUARTER DEDUPE)")
     print("=" * 62)
     print(f"  ⚙️ SKIP_VNDIRECT = {SKIP_VNDIRECT} | PURGE = {PURGE_SUPABASE_BAD} | BATCH = {UPSERT_BATCH_START}")
     print(f"  📚 Từ điển: VAS={len(VAS_WHITELIST)} | ALIAS={len(ALIAS_TO_VAS)} | TRANSLATION={len(TRANSLATION_MAP)}")
