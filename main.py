@@ -1,5 +1,5 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v25.7 (120 HOSE + DROP EMPTY/ZERO BCTC ROWS)
+FINEX VN STOCK DATABASE CRAWLER - v25.8 (HOSE MODULE + DROP EMPTY/ZERO BCTC ROWS)
 ================================================================================
 Changelog v25.7:
   ✅ Bỏ dòng BCTC giá trị 0 theo yêu cầu hiển thị; lọc ngay lúc cào và ở cổng làm sạch cuối.
@@ -31,7 +31,7 @@ Changelog v24.4 (120 mã HOSE; đa nguồn, đối chiếu chéo và lưu proven
      Ghi hai file vào tệp tạm, chỉ thay file chính sau khi cả CSV và Parquet đều ghi thành công.
   ✅ 6 NGUỒN: Hugging Face mirror, vnfinancialdata, Yahoo Finance, TCBS, VNDirect, VPS.
   ✅ 5 TẦNG: kiểm cấu trúc → chuẩn nhãn/đơn vị → kiểm giá trị/độ mới → đối chiếu nguồn → chốt lưu.
-  ✅ UNIVERSE: đúng 120 mã HOSE; mọi mã ngoài danh sách bị loại trước khi lưu.
+  ✅ UNIVERSE: danh mục HOSE lấy từ mô-đun dùng chung; mã ngoài danh sách bị loại trước khi lưu.
   ✅ Không chứa API key trong mã; Supabase ghi dữ liệu đã qua cổng chất lượng.
   ✅ VN-INDEX: Yahoo → TCBS legacy public + TCBS OpenAPI (nếu có TCBS_API_KEY) → VNDirect finfo (2 host) → VNDirect dchart; chỉ nhận tối thiểu 20 phiên OHLC hợp lệ.
   ✅ GIỮ NGUYÊN v19.0: cổng dịch duy nhất force_vietnamese_label() 5 chốt
@@ -3543,7 +3543,7 @@ def main():
     ticker_market_map = load_120_hose_tickers()
     if set(ticker_market_map) != HOSE_TICKER_SET:
         raise RuntimeError("Danh sách chạy và danh sách HOSE chuẩn không khớp.")
-    print(f"  🏦 Universe HOSE đồng bộ app: {len(ticker_market_map)}/120 mã.")
+    print(f"  🏦 Universe HOSE đồng bộ app: {len(ticker_market_map)} mã duy nhất.")
     all_master_records = []
 
     def _accumulate(recs, source):
@@ -3570,7 +3570,7 @@ def main():
             r['Chỉ tiêu tiếng Việt'] = lab
             kept.append(r)
         if dropped_outside:
-            print(f"  🧹 [{source}] loại {dropped_outside:,} dòng ngoài 120 mã HOSE / VN-INDEX.")
+            print(f"  🧹 [{source}] loại {dropped_outside:,} dòng ngoài {len(HOSE_TICKER_SET)} mã HOSE / VN-INDEX.")
         if dropped:
             print(f"  🧹 [{source}] chặn {dropped:,} nhãn Anh/rác ngay khi nạp.")
         if not kept: return
@@ -3766,7 +3766,7 @@ def main():
         allowed_output = HOSE_TICKER_SET | ALLOWED_INDEX_TICKERS
         before_ticker_gate = len(df_clean)
         df_clean = df_clean[df_clean['Mã chứng khoán'].isin(allowed_output)].copy()
-        print(f"  [Cổng mã cuối] Giữ {len(df_clean):,}/{before_ticker_gate:,} dòng thuộc 120 mã HOSE và VN-INDEX.")
+        print(f"  [Cổng mã cuối] Giữ {len(df_clean):,}/{before_ticker_gate:,} dòng thuộc danh mục HOSE hiện tại và VN-INDEX.")
         df_clean, n_sweep = sweep_labels(df_clean)
         df_clean = df_clean.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='first')
         print(f"  [Cổng cuối] Quét lại {len(df_clean):,} nhãn: loại thêm {n_sweep} nhãn Anh/rác sót.")
@@ -3817,7 +3817,7 @@ def main():
     stock_rows = df_clean[df_clean["Mã chứng khoán"].isin(HOSE_TICKER_SET)] if not df_clean.empty else df_clean
     covered_tickers = int(stock_rows["Mã chứng khoán"].nunique()) if not stock_rows.empty else 0
     coverage_ratio = covered_tickers / max(len(HOSE_TICKER_SET), 1)
-    print(f"  🛡️ Cổng lưu: {len(df_clean):,} dòng sạch · độ phủ {covered_tickers}/120 ({coverage_ratio:.1%}).")
+    print(f"  🛡️ Cổng lưu: {len(df_clean):,} dòng sạch · độ phủ {covered_tickers}/{len(HOSE_TICKER_SET)} ({coverage_ratio:.1%}).")
     if len(df_clean) < MIN_CLEAN_ROWS:
         raise RuntimeError(f"Từ chối ghi đè dữ liệu: chỉ có {len(df_clean):,} dòng sạch; cần ≥{MIN_CLEAN_ROWS:,}.")
     if coverage_ratio < MIN_TICKER_COVERAGE_RATIO:
@@ -3906,7 +3906,7 @@ def main():
     print("=" * 62)
     print(f" 🎉 HOÀN TẤT! Tổng: {len(df_clean):,} dòng")
     if not df_clean.empty:
-        print(f" - Số mã cổ phiếu HOSE: {df_clean[df_clean['Mã chứng khoán'].isin(HOSE_TICKER_SET)]['Mã chứng khoán'].nunique()}/120")
+        print(f" - Số mã cổ phiếu HOSE: {df_clean[df_clean['Mã chứng khoán'].isin(HOSE_TICKER_SET)]['Mã chứng khoán'].nunique()}/{len(HOSE_TICKER_SET)}")
         print(f" - Có dữ liệu VN-INDEX: {'Có' if 'VN-INDEX' in set(df_clean['Mã chứng khoán']) else 'Không'}")
         for k, v in df_clean['Loại kỳ'].value_counts().items():
             print(f"     • {k}: {v:,}")
