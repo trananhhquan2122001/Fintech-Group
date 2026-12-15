@@ -901,7 +901,7 @@ jobs:
           echo "✅ Đã push đúng 2 file data chính; các file phụ trong data/ đã được xóa khỏi repository."
 
       # ==========================================
-      # Rebuild Penman SQLite after quarterly merge so it reflects the final dataset.
+      # Build compact Penman Parquet after quarterly merge; avoid oversized SQLite uploads.
       # ==========================================
       - name: Build final Penman financial database
         run: |
@@ -910,23 +910,23 @@ jobs:
           from pathlib import Path
           import pandas as pd
           from phan_loai_nganh_hose import HOSE_TICKERS_120
-          from phan_loai_lam_sach_penman import clean_and_classify, save_clean_data
+          from phan_loai_lam_sach_penman import clean_and_classify
 
           parquet = Path('data/vietnam_stock_database.parquet')
           if not parquet.is_file():
               raise FileNotFoundError(parquet)
           source = pd.read_parquet(parquet)
           clean, audit = clean_and_classify(source, expected_tickers=set(HOSE_TICKERS_120))
-          result = save_clean_data(
-              clean, audit,
-              output_dir='quality_artifacts',
-              sqlite_path='quality_artifacts/finex_penman_clean.sqlite3',
-              write_exports=False,
-              reset_database=True,
-          )
-          if not Path(result['sqlite']).is_file():
-              raise RuntimeError('Không tạo được SQLite Penman.')
-          print(f"✅ SQLite Penman: {result['rows_saved']:,} dòng BCTC sạch.")
+          output = Path('quality_artifacts')
+          output.mkdir(parents=True, exist_ok=True)
+          clean_path = output / 'finex_penman_clean.parquet'
+          audit_path = output / 'bctc_penman_audit.csv'
+          clean.to_parquet(clean_path, index=False, compression='zstd')
+          audit.to_csv(audit_path, index=False, encoding='utf-8-sig')
+          if not clean_path.is_file() or clean_path.stat().st_size == 0:
+              raise RuntimeError('Không tạo được Parquet Penman đã nén.')
+          print(f"✅ Penman Parquet: {len(clean):,} dòng; {clean_path.stat().st_size / 1024 / 1024:.1f} MiB (Zstandard).")
+          print(f"✅ Audit: {len(audit):,} sự kiện; {audit_path.stat().st_size / 1024:.1f} KiB.")
           PYEOF
 
       # ==========================================
@@ -939,8 +939,17 @@ jobs:
           set -e
           python << 'PYEOF'
           from huggingface_hub import HfApi
-          from tenacity import retry, stop_after_attempt, wait_exponential
+          from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
           import os
+
+          def is_transient_hub_error(exc):
+              response = getattr(exc, 'response', None)
+              status = getattr(response, 'status_code', None)
+              if status is not None:
+                  # 4xx (including 403 quota) is deterministic; never resend a large file.
+                  return status in (408, 425, 429) or status >= 500
+              name = type(exc).__name__.casefold()
+              return any(token in name for token in ('timeout', 'connection', 'network', 'protocol', 'eof'))
 
           file_path = 'data/vietnam_stock_database.parquet'
           if not os.path.exists(file_path):
@@ -948,7 +957,7 @@ jobs:
 
           api = HfApi(token=os.environ['HF_TOKEN'])
 
-          @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30))
+          @retry(retry=retry_if_exception(is_transient_hub_error), stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30), reraise=True)
           def upload():
               print('⬆️ Uploading to HuggingFace Space...')
               api.upload_file(
@@ -960,7 +969,8 @@ jobs:
 
           upload()
           print('✅ HuggingFace dataset Parquet upload thành công')
-          @retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=2, min=3, max=45), reraise=True)
+
+          @retry(retry=retry_if_exception(is_transient_hub_error), stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=3, max=30), reraise=True)
           def upload_quality_file(local, remote):
               if not os.path.isfile(local):
                   raise FileNotFoundError(f'Không tìm thấy artifact cần tải lên: {local}')
@@ -975,7 +985,7 @@ jobs:
               )
 
           for local, remote in (
-              ('quality_artifacts/finex_penman_clean.sqlite3', 'du_lieu/finex_quality/finex_penman_clean.sqlite3'),
+              ('quality_artifacts/finex_penman_clean.parquet', 'du_lieu/finex_quality/finex_penman_clean.parquet'),
               ('quality_artifacts/bctc_penman_audit.csv', 'du_lieu/finex_quality/bctc_penman_audit.csv'),
           ):
               if os.path.isfile(local):
@@ -983,9 +993,17 @@ jobs:
                       upload_quality_file(local, remote)
                       print(f'✅ Đã lưu {local} lên {remote}')
                   except Exception as exc:
+                      message = str(exc)
+                      if 'storage limit reached' in message.casefold():
+                          raise RuntimeError(
+                              f'Hugging Face Space đã chạm giới hạn dung lượng khi lưu {local}. '
+                              'Bản SQLite 1.28 GB đã được thay bằng Parquet nén; nếu lỗi còn lặp lại, '
+                              'cần dọn artifact cũ trong Space hoặc giảm dung lượng kho trước khi chạy lại. '
+                              f'Đường dẫn: {remote}. Lỗi: {type(exc).__name__}: {exc}'
+                          ) from exc
                       raise RuntimeError(
                           f'Không tải được artifact {local} lên Space '
-                          'trananhquan2001/trananhquan-terminal sau 5 lần thử. '
+                          'trananhquan2001/trananhquan-terminal sau tối đa 3 lần thử mạng. '
                           'Parquet chính đã được tải; hãy kiểm tra HF_TOKEN có quyền ghi Space '
                           f'và xem lại đường dẫn đích {remote}. Lỗi cuối: {type(exc).__name__}: {exc}'
                       ) from exc
