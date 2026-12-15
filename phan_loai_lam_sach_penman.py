@@ -170,16 +170,21 @@ def clean_and_classify(
     frame["Mã chứng khoán"] = frame["Mã chứng khoán"].map(lambda v: _text(v).upper())
     frame["Chỉ tiêu tiếng Việt"] = frame["Chỉ tiêu tiếng Việt"].map(_text)
     bad_key = frame["Mã chứng khoán"].eq("") | frame["Loại báo cáo"].map(_text).eq("") | frame["Loại kỳ"].map(_text).eq("") | frame["Chỉ tiêu tiếng Việt"].eq("")
-    dates = pd.to_datetime(frame["Ngày kỳ"], errors="coerce")
+    period_text = frame["Ngày kỳ"].map(_text)
+    quarter_parts = period_text.str.extract(r"^(\d{4})-Q([1-4])$", flags=re.I)
+    is_quarter_label = quarter_parts[0].notna()
+    dates = pd.to_datetime(period_text.where(~is_quarter_label), errors="coerce")
     years = pd.to_numeric(frame["Năm"], errors="coerce")
-    bad_key |= dates.isna() | years.isna() | dates.dt.year.ne(years)
+    period_year = dates.dt.year.astype("Float64")
+    period_year.loc[is_quarter_label] = pd.to_numeric(quarter_parts.loc[is_quarter_label, 0], errors="coerce")
+    bad_key |= (dates.isna() & ~is_quarter_label) | years.isna() | period_year.ne(years)
     if expected_tickers is not None:
         allowed = {str(t).strip().upper() for t in expected_tickers} | {"VN-INDEX"}
         bad_key |= ~frame["Mã chứng khoán"].isin(allowed)
     record(1, "DROP_INVALID_KEYS", int(bad_key.sum()), "Bỏ mã/kỳ/ngày/năm sai hoặc ngoài universe được cung cấp.")
     frame = frame.loc[~bad_key].copy()
     frame["Năm"] = years.loc[frame.index].astype("int64")
-    frame["Ngày kỳ"] = dates.loc[frame.index].dt.strftime("%Y-%m-%d")
+    frame["Ngày kỳ"] = period_text.loc[frame.index]
 
     # Tier 2 — numeric validity, empty placeholders and zero provenance policy.
     numeric = frame["Giá trị"].map(_parse_number)
@@ -187,7 +192,7 @@ def clean_and_classify(
     bad_numeric = ~finite
     status = frame.get("Trạng thái kiểm tra", pd.Series("", index=frame.index)).map(_text)
     raw_value_col = next((c for c in ("Giá trị gốc", "raw_value", "Giá trị nguồn") if c in frame.columns), None)
-    source_evidence = status.str.contains(r"nguồn ghi\s*0|số 0 từ nguồn|source[- ]reported zero|reported as zero", case=False, regex=True)
+    source_evidence = status.str.contains(r"(?:nguồn|báo cáo).{0,40}(?:ghi|bằng|reported).{0,20}\b0(?:[.,]0+)?\b|số 0 từ nguồn|source[- ]reported zero|reported as zero", case=False, regex=True)
     if raw_value_col:
         raw_numeric = frame[raw_value_col].map(_parse_number)
         source_evidence |= raw_numeric.eq(0)
@@ -282,6 +287,8 @@ def save_clean_data(
     supabase_on_conflict: str = "ticker,report_type,period_type,report_date,item_vn",
     supabase_store_provenance: bool = False,
     batch_size: int = 200,
+    write_exports: bool = True,
+    reset_database: bool = False,
 ) -> dict[str, Any]:
     """Write CSV/Parquet/SQLite and optionally upsert core rows to existing Supabase.
 
@@ -294,13 +301,17 @@ def save_clean_data(
     csv_path = destination / "bctc_penman_sach.csv"
     parquet_path = destination / "bctc_penman_sach.parquet"
     audit_path = destination / "bctc_penman_audit.csv"
-    clean.to_csv(csv_path, index=False, encoding="utf-8-sig")
-    clean.to_parquet(parquet_path, index=False)
+    if write_exports:
+        clean.to_csv(csv_path, index=False, encoding="utf-8-sig")
+        clean.to_parquet(parquet_path, index=False)
     audit.to_csv(audit_path, index=False, encoding="utf-8-sig")
 
     db_path = Path(sqlite_path) if sqlite_path else DEFAULT_SQLITE
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as connection:
+        if reset_database:
+            connection.execute("DROP TABLE IF EXISTS bctc_penman_sach")
+            connection.execute("DROP TABLE IF EXISTS bctc_penman_audit")
         # Store rows as JSON so the database preserves the full enriched schema across versions.
         payload = clean.astype(object).where(clean.notna(), None).to_dict("records")
         connection.execute("CREATE TABLE IF NOT EXISTS bctc_penman_sach (record_hash TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at_utc TEXT NOT NULL)")
@@ -339,7 +350,9 @@ def save_clean_data(
                 pushed += len(response.data)
             else:
                 pushed += len(payload[offset:offset + batch_size])
-    return {"csv": str(csv_path), "parquet": str(parquet_path), "audit_csv": str(audit_path),
+    return {"csv": str(csv_path) if write_exports else None,
+            "parquet": str(parquet_path) if write_exports else None,
+            "audit_csv": str(audit_path),
             "sqlite": str(db_path), "rows_saved": len(clean), "supabase_rows_upserted": pushed}
 
 
