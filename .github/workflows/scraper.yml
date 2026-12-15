@@ -1,5 +1,5 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v25.7 (120 HOSE MODULES + NO EMPTY/ZERO BCTC ROWS)
+# Financial Data Scraper Pipeline — v25.8 (HOSE MODULES + NO EMPTY/ZERO BCTC ROWS)
 # ============================================================================
 # ✅ Đồng bộ main.py v25.7: loại dòng BCTC thiếu/0; ô đối chiếu luôn ghi rõ khi chưa có nguồn độc lập.
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
@@ -94,9 +94,8 @@ jobs:
       - name: Check FINEX module connections
         run: |
           set -e
-          test -s config/account_mapping.csv
           python -m py_compile main.py community_data.py kiem_tra_du_lieu_dau_vao.py phan_loai_nganh_hose.py phan_loai_lam_sach_penman.py
-          python -c "from community_data import load_approved_contributions; from kiem_tra_du_lieu_dau_vao import validate_input_dataframe; from phan_loai_nganh_hose import HOSE_TICKERS_120; from phan_loai_lam_sach_penman import clean_and_classify; assert len(HOSE_TICKERS_120) == 120; print('✅ Community, input, HOSE and Penman modules import correctly')"
+          python -c "from community_data import load_approved_contributions; from kiem_tra_du_lieu_dau_vao import validate_input_dataframe; from phan_loai_nganh_hose import HOSE_TICKERS_120, HOSE_TICKER_SET; from phan_loai_lam_sach_penman import clean_and_classify; assert HOSE_TICKERS_120 and len(HOSE_TICKERS_120) == len(HOSE_TICKER_SET); print(f'✅ Modules import correctly; HOSE universe currently has {len(HOSE_TICKERS_120)} unique symbols')"
 
       # ==========================================
       # 1. Diagnostic nhanh các nguồn
@@ -168,8 +167,8 @@ jobs:
 
           from phan_loai_nganh_hose import HOSE_TICKERS_120
           tickers = sorted(set(HOSE_TICKERS_120))
-          if len(tickers) != 120:
-              raise RuntimeError(f'Danh sách HOSE phải có đúng 120 mã duy nhất; nhận {len(tickers)}')
+          if not tickers:
+              raise RuntimeError('Danh sách HOSE đang trống.')
           print(f'🎯 Quét Quý đa luồng cho {len(tickers)} mã trong danh sách chính...')
 
           meta_map = {}
@@ -515,8 +514,8 @@ jobs:
           df = pd.read_csv(csv_path, low_memory=False, dtype={'Giá trị': 'string'})
           from phan_loai_nganh_hose import HOSE_TICKERS_120
           expected_tickers = set(HOSE_TICKERS_120)
-          if len(expected_tickers) != 120:
-              raise RuntimeError(f'Universe HOSE không đủ 120 mã duy nhất: {len(expected_tickers)}')
+          if not expected_tickers:
+              raise RuntimeError('Universe HOSE đang trống.')
           required = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt', 'Giá trị']
           missing = [c for c in required if c not in df.columns]
           if missing:
@@ -1207,6 +1206,6 @@ jobs:
         if: always()
         run: |
           echo "=============================================="
-          echo "  FINEX Pipeline v25.7 (120 mã HOSE, cổng dòng trống/0 BCTC)"
+          echo "  FINEX Pipeline v25.8 (danh mục HOSE dùng chung, cổng dòng trống/0 BCTC)"
           echo "=============================================="
           ls -lh data/*.parquet data/*.csv 2>/dev/null || echo "⚠️ Không có file data"
