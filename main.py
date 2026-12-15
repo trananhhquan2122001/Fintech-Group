@@ -92,6 +92,7 @@ from phan_loai_nganh_hose import (
     load_120_hose_tickers, get_company_profile, classify_dataframe,
 )
 from kiem_tra_du_lieu_dau_vao import validate_input_dataframe
+from phan_loai_lam_sach_penman import clean_and_classify, save_clean_data
 
 # --- Bộ đối chiếu BCTC gốc gộp trong main.py để chạy độc lập ---
 MANIFEST_DEFAULT = os.environ.get(
@@ -3482,6 +3483,50 @@ def _cleanup_temp_files():
     if removed:
         print(f"  🧽 Đã dọn {removed} file tạm.")
 
+def run_penman_cleaning_module(df):
+    """Classify cleaned BCTC rows and save an auditable SQLite sidecar."""
+    if df is None or df.empty:
+        return df
+    statement_mask = df["Loại báo cáo"].fillna("").astype(str).str.contains(
+        r"bảng cân đối|kết quả kinh doanh|kết quả hoạt động|lưu chuyển tiền|balance sheet|income statement|cash flow",
+        case=False, regex=True, na=False,
+    )
+    if not statement_mask.any():
+        print("  ℹ️ [Penman] Không có dòng BCTC để phân loại.")
+        return df
+
+    row_id = "_finex_penman_row_id"
+    work = df.copy()
+    work[row_id] = np.arange(len(work), dtype="int64")
+    financial_rows = work.loc[statement_mask].copy()
+    classified, audit = clean_and_classify(financial_rows, expected_tickers=set(HOSE_TICKER_SET))
+    valid_ids = set(pd.to_numeric(classified[row_id], errors="coerce").dropna().astype(int))
+    before = int(statement_mask.sum())
+    work = work.loc[~statement_mask | work[row_id].isin(valid_ids)].copy()
+    if not classified.empty:
+        classified["_penman_display"] = (
+            classified["Trạng thái đối chiếu Penman"].fillna("").astype(str)
+            + "; nhóm=" + classified["Phân loại hoạt động/tài chính"].fillna("UNCLASSIFIED").astype(str)
+            + "; ánh xạ=" + classified["Trạng thái ánh xạ Penman"].fillna("Chưa có ánh xạ").astype(str)
+        )
+        status_by_id = classified.set_index(row_id)["_penman_display"]
+        selected = work[row_id].isin(status_by_id.index)
+        addition = work.loc[selected, row_id].map(status_by_id)
+        old_status = work.loc[selected, "Trạng thái kiểm tra"].fillna("").astype(str).str.strip()
+        work.loc[selected, "Trạng thái kiểm tra"] = old_status + " | Penman: " + addition.astype(str)
+
+    os.makedirs("quality_artifacts", exist_ok=True)
+    saved = save_clean_data(
+        classified.drop(columns=[row_id], errors="ignore"),
+        audit,
+        output_dir="quality_artifacts",
+        sqlite_path="quality_artifacts/finex_penman_clean.sqlite3",
+        write_exports=False,
+    )
+    print(f"  🧭 [Penman] BCTC hợp lệ {len(classified):,}/{before:,}; SQLite={saved['sqlite']}.")
+    return work.drop(columns=[row_id], errors="ignore")
+
+
 # ==========================================
 # 11. MAIN (GIỮ KHUNG BƯỚC 0->8 + 🆕 v22 BƯỚC 6.5 + CHỈ 2 FILE OUTPUT)
 # ==========================================
@@ -3730,6 +3775,8 @@ def main():
         df_clean = reconcile_with_official_filings(df_clean)
         # Chỉ gắn cờ EPS lệch mạnh so với LNST/số cổ phiếu cùng kỳ; không ghi đè số nguồn.
         df_clean = flag_eps_unit_mismatches(df_clean)
+        # Penman: phân loại sau đối chiếu nguồn; các mục chưa xác minh được gắn nhãn.
+        df_clean = run_penman_cleaning_module(df_clean)
         # Tier 5 export guard: remove any row that became blank/non-numeric
         # during reconciliation or derived-metric assembly. A genuine 0 remains
         # numeric and is retained; missing markers are never rewritten as 0.
