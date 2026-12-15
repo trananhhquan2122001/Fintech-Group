@@ -91,6 +91,13 @@ jobs:
           echo "📦 Đã cài:"
           pip list | grep -Ei "^(yfinance|pandas|numpy|pyarrow|httpx|supabase|cloudscraper|huggingface-hub|tenacity|pymupdf) "
 
+      - name: Check FINEX module connections
+        run: |
+          set -e
+          test -s config/account_mapping.csv
+          python -m py_compile main.py community_data.py kiem_tra_du_lieu_dau_vao.py phan_loai_nganh_hose.py phan_loai_lam_sach_penman.py
+          python -c "from community_data import load_approved_contributions; from kiem_tra_du_lieu_dau_vao import validate_input_dataframe; from phan_loai_nganh_hose import HOSE_TICKERS_120; from phan_loai_lam_sach_penman import clean_and_classify; assert len(HOSE_TICKERS_120) == 120; print('✅ Community, input, HOSE and Penman modules import correctly')"
+
       # ==========================================
       # 1. Diagnostic nhanh các nguồn
       # ==========================================
@@ -895,6 +902,35 @@ jobs:
           echo "✅ Đã push đúng 2 file data chính; các file phụ trong data/ đã được xóa khỏi repository."
 
       # ==========================================
+      # Rebuild Penman SQLite after quarterly merge so it reflects the final dataset.
+      # ==========================================
+      - name: Build final Penman financial database
+        run: |
+          set -e
+          python << 'PYEOF'
+          from pathlib import Path
+          import pandas as pd
+          from phan_loai_nganh_hose import HOSE_TICKERS_120
+          from phan_loai_lam_sach_penman import clean_and_classify, save_clean_data
+
+          parquet = Path('data/vietnam_stock_database.parquet')
+          if not parquet.is_file():
+              raise FileNotFoundError(parquet)
+          source = pd.read_parquet(parquet)
+          clean, audit = clean_and_classify(source, expected_tickers=set(HOSE_TICKERS_120))
+          result = save_clean_data(
+              clean, audit,
+              output_dir='quality_artifacts',
+              sqlite_path='quality_artifacts/finex_penman_clean.sqlite3',
+              write_exports=False,
+              reset_database=True,
+          )
+          if not Path(result['sqlite']).is_file():
+              raise RuntimeError('Không tạo được SQLite Penman.')
+          print(f"✅ SQLite Penman: {result['rows_saved']:,} dòng BCTC sạch.")
+          PYEOF
+
+      # ==========================================
       # 5. Upload HuggingFace (retry 3 lần)
       # ==========================================
       - name: Push to HuggingFace
@@ -925,6 +961,18 @@ jobs:
 
           upload()
           print('✅ HuggingFace upload thành công')
+          for local, remote in (
+              ('quality_artifacts/finex_penman_clean.sqlite3', 'du_lieu/finex_quality/finex_penman_clean.sqlite3'),
+              ('quality_artifacts/bctc_penman_audit.csv', 'du_lieu/finex_quality/bctc_penman_audit.csv'),
+          ):
+              if os.path.isfile(local):
+                  api.upload_file(
+                      path_or_fileobj=local,
+                      path_in_repo=remote,
+                      repo_id='trananhhquan2001/trananhquan-terminal',
+                      repo_type='space',
+                  )
+                  print(f'✅ Đã lưu {local} lên {remote}')
           PYEOF
 
       # ==========================================
