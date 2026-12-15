@@ -959,19 +959,36 @@ jobs:
               )
 
           upload()
-          print('✅ HuggingFace upload thành công')
+          print('✅ HuggingFace dataset Parquet upload thành công')
+          @retry(stop=stop_after_attempt(5), wait=wait_exponential(multiplier=2, min=3, max=45), reraise=True)
+          def upload_quality_file(local, remote):
+              if not os.path.isfile(local):
+                  raise FileNotFoundError(f'Không tìm thấy artifact cần tải lên: {local}')
+              print(f'⬆️ Upload artifact: {local} -> {remote}')
+              # Khởi tạo client mới mỗi lượt để tránh giữ trạng thái HTTP lỗi.
+              client = HfApi(token=os.environ['HF_TOKEN'])
+              return client.upload_file(
+                  path_or_fileobj=local,
+                  path_in_repo=remote,
+                  repo_id='trananhquan2001/trananhquan-terminal',
+                  repo_type='space',
+              )
+
           for local, remote in (
               ('quality_artifacts/finex_penman_clean.sqlite3', 'du_lieu/finex_quality/finex_penman_clean.sqlite3'),
               ('quality_artifacts/bctc_penman_audit.csv', 'du_lieu/finex_quality/bctc_penman_audit.csv'),
           ):
               if os.path.isfile(local):
-                  api.upload_file(
-                      path_or_fileobj=local,
-                      path_in_repo=remote,
-                      repo_id='trananhhquan2001/trananhquan-terminal',
-                      repo_type='space',
-                  )
-                  print(f'✅ Đã lưu {local} lên {remote}')
+                  try:
+                      upload_quality_file(local, remote)
+                      print(f'✅ Đã lưu {local} lên {remote}')
+                  except Exception as exc:
+                      raise RuntimeError(
+                          f'Không tải được artifact {local} lên Space '
+                          'trananhquan2001/trananhquan-terminal sau 5 lần thử. '
+                          'Parquet chính đã được tải; hãy kiểm tra HF_TOKEN có quyền ghi Space '
+                          f'và xem lại đường dẫn đích {remote}. Lỗi cuối: {type(exc).__name__}: {exc}'
+                      ) from exc
           PYEOF
 
       # ==========================================
@@ -1209,3 +1226,5 @@ jobs:
           echo "  FINEX Pipeline v25.8 (danh mục HOSE dùng chung, cổng dòng trống/0 BCTC)"
           echo "=============================================="
           ls -lh data/*.parquet data/*.csv 2>/dev/null || echo "⚠️ Không có file data"
+
+
