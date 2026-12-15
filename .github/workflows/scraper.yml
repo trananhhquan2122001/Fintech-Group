@@ -1,7 +1,7 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v25.8 (HOSE MODULES + NO EMPTY/ZERO BCTC ROWS)
+# Financial Data Scraper Pipeline — v25.9 (HOSE MODULES + SCOPE-AWARE DEDUP)
 # ============================================================================
-# ✅ Đồng bộ main.py v25.7: loại dòng BCTC thiếu/0; ô đối chiếu luôn ghi rõ khi chưa có nguồn độc lập.
+# ✅ Đồng bộ main.py v25.9: khử trùng theo phạm vi/đơn vị, gắn cờ chênh lệch giữa nguồn.
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
 #           + bỏ git-auto-commit-action, dùng git thuần (chỉ commit đúng 2 file)
@@ -95,7 +95,7 @@ jobs:
         run: |
           set -e
           python -m py_compile main.py community_data.py kiem_tra_du_lieu_dau_vao.py phan_loai_nganh_hose.py phan_loai_lam_sach_penman.py
-          python -c "from community_data import load_approved_contributions; from kiem_tra_du_lieu_dau_vao import validate_input_dataframe; from phan_loai_nganh_hose import HOSE_TICKERS_120, HOSE_TICKER_SET; from phan_loai_lam_sach_penman import clean_and_classify; assert HOSE_TICKERS_120 and len(HOSE_TICKERS_120) == len(HOSE_TICKER_SET); print(f'✅ Modules import correctly; HOSE universe currently has {len(HOSE_TICKERS_120)} unique symbols')"
+          python -c "from community_data import load_approved_contributions; from kiem_tra_du_lieu_dau_vao import validate_input_dataframe; from phan_loai_nganh_hose import HOSE_TICKERS_120, HOSE_TICKER_SET; from phan_loai_lam_sach_penman import clean_and_classify; assert len(HOSE_TICKERS_120) == 120 and len(HOSE_TICKER_SET) == 120; print('✅ Community, input, HOSE-120 and Penman modules import correctly')"
 
       # ==========================================
       # 1. Diagnostic nhanh các nguồn
@@ -167,8 +167,8 @@ jobs:
 
           from phan_loai_nganh_hose import HOSE_TICKERS_120
           tickers = sorted(set(HOSE_TICKERS_120))
-          if not tickers:
-              raise RuntimeError('Danh sách HOSE đang trống.')
+          if len(tickers) != 120:
+              raise RuntimeError(f'Danh sách HOSE cần đúng 120 mã duy nhất; nhận {len(tickers)}')
           print(f'🎯 Quét Quý đa luồng cho {len(tickers)} mã trong danh sách chính...')
 
           meta_map = {}
@@ -514,8 +514,8 @@ jobs:
           df = pd.read_csv(csv_path, low_memory=False, dtype={'Giá trị': 'string'})
           from phan_loai_nganh_hose import HOSE_TICKERS_120
           expected_tickers = set(HOSE_TICKERS_120)
-          if not expected_tickers:
-              raise RuntimeError('Universe HOSE đang trống.')
+          if len(expected_tickers) != 120:
+              raise RuntimeError(f'Universe HOSE cần đúng 120 mã duy nhất; nhận {len(expected_tickers)}')
           required = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt', 'Giá trị']
           missing = [c for c in required if c not in df.columns]
           if missing:
@@ -613,7 +613,11 @@ jobs:
               df.loc[quarter_mismatch, 'Trạng thái kiểm tra'] = notes.map(lambda x: f'{x}; {note}' if x.strip() else note)
           print(f'🗓️ Chuẩn hóa {normalized_quarter_count:,} nhãn Quý 1–4 có ngày kỳ khớp; gắn cờ {int(quarter_mismatch.sum()):,} dòng không khớp.')
 
-          dedup_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
+          dedup_keys = [
+              'Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt',
+              'Phạm vi báo cáo', 'Chế độ kế toán', 'Đơn vị tiền tệ', 'Đơn vị chuẩn',
+              'Cơ sở kỳ', 'Ngày bắt đầu kỳ', 'Tình trạng điều chỉnh',
+          ]
           dedup_keys = [column for column in dedup_keys if column in df.columns]
           before_dedup = len(df)
           # If the same normalized period has conflicting values, keep the
@@ -638,7 +642,7 @@ jobs:
           duplicate_rows = int(df.duplicated(subset=dedup_keys, keep='first').sum())
           df = df.drop(columns=['_dedupe_value'])
           df = df.drop_duplicates(subset=dedup_keys, keep='first')
-          print(f'🌐 Cổng từ điển/kỳ: chuẩn hóa {translated_count:,} nhãn; loại {rejected_count:,} nhãn; chuẩn hóa {normalized_quarter_count:,} quý; gộp {duplicate_rows:,} dòng trùng; xung đột giá trị={int(conflict_winner.sum()):,}.')
+          print(f'🌐 Cổng từ điển/kỳ: chuẩn hóa {translated_count:,} nhãn; loại {rejected_count:,} nhãn; chuẩn hóa {normalized_quarter_count:,} quý; gộp {duplicate_rows:,} dòng trùng cùng kỳ/phạm vi/đơn vị; xung đột giá trị={int(conflict_winner.sum()):,}.')
 
           total = len(df)
           tickers = df['Mã chứng khoán'].nunique() if 'Mã chứng khoán' in df.columns else 0
@@ -1241,7 +1245,7 @@ jobs:
         if: always()
         run: |
           echo "=============================================="
-          echo "  FINEX Pipeline v25.8 (danh mục HOSE dùng chung, cổng dòng trống/0 BCTC)"
+          echo "  FINEX Pipeline v25.9 (120 HOSE, khử trùng theo phạm vi/đơn vị, đối chiếu nguồn)"
           echo "=============================================="
           ls -lh data/*.parquet data/*.csv 2>/dev/null || echo "⚠️ Không có file data"
 
