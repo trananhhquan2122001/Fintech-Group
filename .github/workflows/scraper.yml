@@ -1,19 +1,18 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v25.5 (NO EMPTY ROWS/CROSSCHECK CELLS)
+# Financial Data Scraper Pipeline — v25.7 (120 HOSE MODULES + NO EMPTY/ZERO BCTC ROWS)
 # ============================================================================
-# ✅ v25.5: loại dòng thiếu khóa/nhãn/giá trị, bỏ cột rỗng do file nguồn tạo ra;
-#    ô Nguồn đối chiếu ghi rõ chưa có nguồn độc lập thay vì để trắng. Giữ số 0 hợp lệ.
+# ✅ Đồng bộ main.py v25.7: loại dòng BCTC thiếu/0; ô đối chiếu luôn ghi rõ khi chưa có nguồn độc lập.
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
 #           + bỏ git-auto-commit-action, dùng git thuần (chỉ commit đúng 2 file)
 # ✅ FIX 3: chặn pandas 3.x (<3) + numpy <2.3 để đúng tuyến code đã kiểm chứng
 # ✅ FIX 4: Supabase sync batch 800 -> 200 + retry + đổi client (hết ConnectionTerminated)
-# ✅ FIX 5: vũ trụ mã lấy trực tiếp từ main.py; quality gate động 95% (122 mã -> tính tự động từ danh sách main.py), báo rõ mã thiếu
+# ✅ Danh sách HOSE tập trung tại phan_loai_nganh_hose.py; crawler và workflow cùng dùng một nguồn.
 # ✅ VN-INDEX: xác thực tối thiểu 20 phiên OHLC thật, không commit nếu dữ liệu quá cũ hoặc thiếu cột.
 # ✅ Giữ nguyên: bỏ VNDirect BCTC, quét Quý đa luồng, clean/verify, HF + Supabase
 # ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
 # ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
-# ✅ Đọc danh mục từ raw_tickers (bản cũ) hoặc HOSE_TICKERS_120 (crawler v24.4/v24.5).
+# ✅ Đọc danh mục mã từ phan_loai_nganh_hose.py.
 # ✅ Parquet giữ đầy đủ provenance; CSV luôn giữ nguồn/trạng thái và tự gọn tên/ngành/count khi gần giới hạn GitHub.
 # ✅ Supabase mặc định nhận 9 cột schema chuẩn; có thể bật lưu provenance sau khi áp dụng SQL migration.
 # ✅ CSV giữ số nguyên VND không có đuôi .0; số có phần lẻ giữ dấu chấm và phần lẻ thật. Parquet vẫn là số để tính toán.
@@ -160,17 +159,10 @@ jobs:
           df = pd.read_csv(csv_path, low_memory=False)
           cols = list(df.columns)
 
-          import re
-          with open('main.py', 'r', encoding='utf-8') as f:
-              main_source = f.read()
-          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
-          if not ticker_match:
-              raise RuntimeError('Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
-          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
-          ticker_set = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
-          if not ticker_set:
-              raise RuntimeError('Danh sách raw_tickers trong main.py rỗng')
-          tickers = sorted(ticker_set)
+          from phan_loai_nganh_hose import HOSE_TICKERS_120
+          tickers = sorted(set(HOSE_TICKERS_120))
+          if len(tickers) != 120:
+              raise RuntimeError(f'Danh sách HOSE phải có đúng 120 mã duy nhất; nhận {len(tickers)}')
           print(f'🎯 Quét Quý đa luồng cho {len(tickers)} mã trong danh sách chính...')
 
           meta_map = {}
@@ -209,7 +201,7 @@ jobs:
                           series = tbl[col_dt].dropna()
                           for item_label, val in series.items():
                               v_num = pd.to_numeric(val, errors='coerce')
-                              if pd.isna(v_num) or not np.isfinite(float(v_num)):
+                              if pd.isna(v_num) or not np.isfinite(float(v_num)) or float(v_num) == 0:
                                   continue
                               metric_vn = finex_dictionary.force_vietnamese_label(str(item_label).strip(), rep_name)
                               if not metric_vn:
@@ -345,6 +337,19 @@ jobs:
           missing_columns = [c for c in required_keys if c not in df.columns]
           if missing_columns:
               raise RuntimeError(f'CSV thiếu cột bắt buộc sau làm sạch: {missing_columns}')
+          # Keep this workflow gate consistent with main.py Tier 1: a zero on
+          # a financial-statement line is omitted from the export. Zero market
+          # observations (for example index volume) remain valid.
+          report_text = df['Loại báo cáo'].fillna('').astype(str).str.casefold()
+          is_statement = report_text.str.contains(
+              r'bảng cân đối|kết quả kinh doanh|lưu chuyển tiền', regex=True, na=False
+          )
+          numeric_for_zero_gate = pd.to_numeric(df['Giá trị'], errors='coerce')
+          zero_statement = is_statement & numeric_for_zero_gate.eq(0)
+          removed_zero_statement = int(zero_statement.sum())
+          if removed_zero_statement:
+              df = df.loc[~zero_statement].copy()
+              print(f'🧹 Đồng bộ cổng main.py: loại {removed_zero_statement:,} dòng BCTC có giá trị 0.')
           empty_tokens = {'', 'nan', 'none', 'null', 'n/a', 'na', '-', '--', 'undefined'}
           complete = pd.Series(True, index=df.index)
           for col in required_keys[:-1]:
@@ -370,7 +375,7 @@ jobs:
 
           csv_mb = os.path.getsize(csv_path) / 1024 / 1024
           pq_mb  = os.path.getsize(pq_path) / 1024 / 1024 if os.path.exists(pq_path) else 0
-          print(f'🧹 Làm sạch: {before_rows:,} -> {after_rows:,} dòng | dòng thiếu khóa=0 | ô đối chiếu rỗng=0 | số 0 hợp lệ được giữ | CSV: {csv_mb:.2f} MB | Parquet: {pq_mb:.2f} MB')
+          print(f'🧹 Làm sạch: {before_rows:,} -> {after_rows:,} dòng | BCTC giá trị 0 đã loại | ô đối chiếu rỗng=0 | CSV: {csv_mb:.2f} MB | Parquet: {pq_mb:.2f} MB')
           PYEOF
 
       # ==========================================
@@ -501,14 +506,10 @@ jobs:
 
           # Giữ nguyên biểu diễn gốc của Giá trị để chuẩn hóa chuỗi cuối mà không tự thêm .0.
           df = pd.read_csv(csv_path, low_memory=False, dtype={'Giá trị': 'string'})
-          with open('main.py', 'r', encoding='utf-8') as f:
-              main_source = f.read()
-          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
-          if not ticker_match:
-              print('❌ Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
-              sys.exit(1)
-          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
-          expected_tickers = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
+          from phan_loai_nganh_hose import HOSE_TICKERS_120
+          expected_tickers = set(HOSE_TICKERS_120)
+          if len(expected_tickers) != 120:
+              raise RuntimeError(f'Universe HOSE không đủ 120 mã duy nhất: {len(expected_tickers)}')
           required = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt', 'Giá trị']
           missing = [c for c in required if c not in df.columns]
           if missing:
@@ -525,8 +526,9 @@ jobs:
               df['Năm'] = year_text_for_rows
 
           # Drop genuinely empty/malformed records, including 0 placeholders
-          # with no ticker, statement, period, date, or metric. Keep a reported
-          # zero when it is attached to a complete financial-statement row.
+          # with no ticker, statement, period, date, or metric. BCTC zero rows
+          # have already been omitted by the shared gate above; valid zeroes
+          # outside statements (such as an index's zero volume) remain allowed.
           row_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
           placeholder_tokens = {'', 'nan', 'none', 'null', 'n/a', 'na', '-', '--', 'undefined'}
           missing_key = pd.Series(False, index=df.index)
@@ -542,7 +544,7 @@ jobs:
               numeric_values = numeric_values.loc[~empty_or_bad]
           print(f'🧹 Dòng rỗng/không hợp lệ bị loại: {removed_bad_rows:,}; trong đó 0 placeholder: {blank_zero_rows:,}.')
           valid_zero_rows = int(numeric_values.eq(0).sum())
-          print(f'ℹ️ Giữ {valid_zero_rows:,} số 0 có đủ mã, kỳ, ngày và chỉ tiêu; không tự coi số 0 thật là ô trống.')
+          print(f'ℹ️ Còn {valid_zero_rows:,} số 0 ngoài BCTC, ví dụ khối lượng bằng 0; các dòng BCTC giá trị 0 đã bị loại.')
 
           # Không để trống provenance: ghi rõ các dòng cũ chưa rõ nguồn, không gán nguồn giả.
           for column, default in (
@@ -1157,6 +1159,6 @@ jobs:
         if: always()
         run: |
           echo "=============================================="
-          echo "  FINEX Pipeline v25.5 (120 mã HOSE, cổng dòng trống)"
+          echo "  FINEX Pipeline v25.7 (120 mã HOSE, cổng dòng trống/0 BCTC)"
           echo "=============================================="
           ls -lh data/*.parquet data/*.csv 2>/dev/null || echo "⚠️ Không có file data"
