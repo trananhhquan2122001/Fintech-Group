@@ -1,0 +1,20 @@
+item_vn,statement_section,analytical_class,mapping_status,evidence_required,reviewer,notes
+Các khoản phải thu ngắn hạn,BALANCE_SHEET,OPERATING_ASSET,REVIEW_REQUIRED,Official statement and notes,,Do not aggregate with detailed child accounts until taxonomy is reviewed.
+Hàng tồn kho,BALANCE_SHEET,OPERATING_ASSET,REVIEW_REQUIRED,Official statement and notes,,Manufacturing and retail relevance varies by industry.
+Tài sản cố định hữu hình,BALANCE_SHEET,OPERATING_ASSET,REVIEW_REQUIRED,Official statement and notes,,Use net carrying amount only.
+Tài sản cố định vô hình,BALANCE_SHEET,OPERATING_ASSET,REVIEW_REQUIRED,Official statement and notes,,Review goodwill and financial-company cases.
+Chi phí xây dựng cơ bản dở dang,BALANCE_SHEET,OPERATING_ASSET,REVIEW_REQUIRED,Official statement and notes,,Classify by project purpose.
+Phải trả người bán ngắn hạn,BALANCE_SHEET,OPERATING_LIABILITY,REVIEW_REQUIRED,Official statement and notes,,Operating classification pending source review.
+Người mua trả tiền trước ngắn hạn,BALANCE_SHEET,OPERATING_LIABILITY,REVIEW_REQUIRED,Official statement and notes,,Project/industry context required.
+Thuế và các khoản phải nộp Nhà nước,BALANCE_SHEET,OPERATING_LIABILITY,REVIEW_REQUIRED,Official statement and notes,,Do not map tax payable to debt.
+Vay và nợ thuê tài chính ngắn hạn,BALANCE_SHEET,FINANCIAL_OBLIGATION,REVIEW_REQUIRED,Official statement and notes,,Verify lease inclusion and maturity.
+Vay và nợ thuê tài chính dài hạn,BALANCE_SHEET,FINANCIAL_OBLIGATION,REVIEW_REQUIRED,Official statement and notes,,Verify lease inclusion and maturity.
+Trái phiếu phát hành,BALANCE_SHEET,FINANCIAL_OBLIGATION,REVIEW_REQUIRED,Official statement and notes,,Check convertible and related-party terms.
+Tiền và các khoản tương đương tiền,BALANCE_SHEET,UNCLASSIFIED,REVIEW_REQUIRED,Official statement and liquidity policy,,Do not assume all cash is excess financial cash.
+Đầu tư tài chính ngắn hạn,BALANCE_SHEET,FINANCIAL_ASSET,REVIEW_REQUIRED,Official statement and notes,,Review operating purpose and restricted balances.
+Đầu tư tài chính dài hạn,BALANCE_SHEET,FINANCIAL_ASSET,REVIEW_REQUIRED,Official statement and notes,,Review strategic operating investments.
+Lợi nhuận thuần từ hoạt động kinh doanh,INCOME_STATEMENT,OPERATING_PROFIT,REVIEW_REQUIRED,Same scope and period statement,,Tax allocation must be documented.
+Chi phí thuế thu nhập doanh nghiệp hiện hành,INCOME_STATEMENT,INCOME_TAX,REVIEW_REQUIRED,Same scope and period statement,,Use with pretax income; flag unusual tax rates.
+Lợi nhuận kế toán trước thuế,INCOME_STATEMENT,PRETAX_PROFIT,REVIEW_REQUIRED,Same scope and period statement,,Use only comparable reporting basis.
+Lợi nhuận sau thuế của công ty mẹ,INCOME_STATEMENT,COMMON_NET_INCOME,REVIEW_REQUIRED,Consolidated statement,,Do not substitute total net income without review.
+Vốn chủ sở hữu của cổ đông công ty mẹ,BALANCE_SHEET,COMMON_EQUITY,REVIEW_REQUIRED,Consolidated statement and notes,,Average beginning/end equity required for ROE.
