@@ -92,7 +92,7 @@ from phan_loai_nganh_hose import (
     load_120_hose_tickers, get_company_profile, classify_dataframe,
 )
 from kiem_tra_du_lieu_dau_vao import validate_input_dataframe
-from phan_loai_lam_sach_penman import clean_and_classify, save_clean_data
+from phan_loai_lam_sach_penman import clean_and_classify
 
 # --- Bộ đối chiếu BCTC gốc gộp trong main.py để chạy độc lập ---
 MANIFEST_DEFAULT = os.environ.get(
@@ -3484,7 +3484,7 @@ def _cleanup_temp_files():
         print(f"  🧽 Đã dọn {removed} file tạm.")
 
 def run_penman_cleaning_module(df):
-    """Classify cleaned BCTC rows and save an auditable SQLite sidecar."""
+    """Classify BCTC rows and add transparent Penman review labels."""
     if df is None or df.empty:
         return df
     statement_mask = df["Loại báo cáo"].fillna("").astype(str).str.contains(
@@ -3515,15 +3515,10 @@ def run_penman_cleaning_module(df):
         old_status = work.loc[selected, "Trạng thái kiểm tra"].fillna("").astype(str).str.strip()
         work.loc[selected, "Trạng thái kiểm tra"] = old_status + " | Penman: " + addition.astype(str)
 
-    os.makedirs("quality_artifacts", exist_ok=True)
-    saved = save_clean_data(
-        classified.drop(columns=[row_id], errors="ignore"),
-        audit,
-        output_dir="quality_artifacts",
-        sqlite_path="quality_artifacts/finex_penman_clean.sqlite3",
-        write_exports=False,
+    print(
+        f"  🧭 [Penman] BCTC hợp lệ {len(classified):,}/{before:,}; "
+        "đã gắn nhãn chờ đối chiếu; artifact nén sẽ được tạo từ dữ liệu cuối trong workflow."
     )
-    print(f"  🧭 [Penman] BCTC hợp lệ {len(classified):,}/{before:,}; SQLite={saved['sqlite']}.")
     return work.drop(columns=[row_id], errors="ignore")
 
 
