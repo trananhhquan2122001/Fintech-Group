@@ -1,10 +1,15 @@
 """
-FINEX VN STOCK DATABASE CRAWLER - v25.9 (SCOPE-AWARE DEDUP + SOURCE RECONCILIATION)
+FINEX VN STOCK DATABASE CRAWLER - v26.0 (DIVIDEND HISTORY + PERIOD-ALIGNED ROE)
 ================================================================================
 Changelog v25.9:
   ✅ Khử trùng theo mã/chỉ tiêu/kỳ kèm phạm vi, chuẩn kế toán và đơn vị; không xóa nhầm số liệu khác cơ sở.
   ✅ Đối chiếu giá trị giữa nguồn độc lập trước khi chọn bản ưu tiên; xung đột thiếu metadata được gắn cờ.
   ✅ Loại bản ghi trùng chính xác và ghi số lượng đã gộp; cổng cuối chặn trùng nghiệp vụ còn sót.
+Changelog v26.0:
+  ✅ Giữ từng sự kiện cổ tức theo ngày; lưu tiền/cổ phiếu, tỷ lệ trên mệnh giá,
+     URL nguồn và trạng thái chưa đối chiếu; không gộp nhiều đợt trong cùng năm.
+  ✅ ROE năm dùng LNST và vốn chủ bình quân cùng phạm vi, chuẩn kế toán, tiền tệ,
+     đơn vị và cơ sở kỳ; thiếu số dư đầu kỳ thì không tự tạo tỷ lệ.
 Changelog v25.7:
   ✅ Bỏ dòng BCTC giá trị 0 theo yêu cầu hiển thị; lọc ngay lúc cào và ở cổng làm sạch cuối.
   ✅ Loại ô trống/dấu gạch/giá trị không phải số; không tự biến giá trị thiếu thành 0.
@@ -2460,9 +2465,65 @@ def fetch_historical_dividends(symbol, ticker_obj, min_year=2000):
                                 'Loại kỳ': 'Sự kiện cổ tức', 'Năm': year_val, 'Ngày kỳ': date_str,
                                 'Chỉ tiêu tiếng Việt': 'Lịch sử trả cổ tức bằng tiền (VND/Cổ phiếu)', 'Giá trị': fv,
                                 '_raw_metric_label': 'Dividends', '_raw_period_date': date_str,
-                                '_source_url': f"https://finance.yahoo.com/quote/{symbol}.VN/history/"
+                                '_source_url': f"https://finance.yahoo.com/quote/{symbol}.VN/history/",
+                                'Nguồn dữ liệu': 'Yahoo Finance via yfinance',
+                                'Nguồn đối chiếu': 'Chưa đối chiếu công bố VSDC/HOSE/doanh nghiệp',
+                                'Trạng thái kiểm tra': 'Sự kiện lịch sử · chưa xác minh độc lập',
+                                'Số nguồn đối chiếu': 0,
+                                'Nhà cung cấp ghi nhận': 'Yahoo Finance',
+                                'URL nguồn': f"https://finance.yahoo.com/quote/{symbol}.VN/history/",
                             })
+                            cash_amount = float(fv)
+                            if cash_amount > 0:
+                                records.append({
+                                    'Mã chứng khoán': symbol, 'Tên doanh nghiệp': company_name,
+                                    'Tên ngành': sector_name,
+                                    'Loại báo cáo': 'Chỉ số thị trường, Định giá & Cổ tức',
+                                    'Loại kỳ': 'Sự kiện cổ tức', 'Năm': year_val, 'Ngày kỳ': date_str,
+                                    'Chỉ tiêu tiếng Việt': 'Tỷ lệ cổ tức tiền mặt trên mệnh giá (%)',
+                                    'Giá trị': round(cash_amount / 100.0, 6),
+                                    '_raw_metric_label': 'Cash dividend / par value (%)',
+                                    '_raw_period_date': date_str,
+                                    '_source_url': f"https://finance.yahoo.com/quote/{symbol}.VN/history/",
+                                    'Nguồn dữ liệu': 'Yahoo Finance via yfinance',
+                                    'Nguồn đối chiếu': 'Chưa đối chiếu công bố VSDC/HOSE/doanh nghiệp',
+                                    'Trạng thái kiểm tra': 'Tỷ lệ suy ra từ tiền/cp và mệnh giá 10.000 · chưa xác minh độc lập',
+                                    'Số nguồn đối chiếu': 0,
+                                    'Nhà cung cấp ghi nhận': 'Yahoo Finance',
+                                    'URL nguồn': f"https://finance.yahoo.com/quote/{symbol}.VN/history/",
+                                })
     except Exception: pass
+    # Yahoo actions include split factors (for example 2.0 means two shares for
+    # each old share). Keep them explicitly separate from cash dividends and
+    # label them as unverified until matched to a VSDC/HOSE issuer notice.
+    try:
+        splits = ticker_obj.splits
+        if splits is not None and not splits.empty:
+            for date_idx, split_factor in splits.items():
+                date_str = str(date_idx).split('T')[0].split(' ')[0]
+                year_val = date_str[:4]
+                factor = format_value(split_factor)
+                if (year_val.isdigit() and int(year_val) >= min_year and
+                        factor is not None and float(factor) > 1.0):
+                    additional_pct = (float(factor) - 1.0) * 100.0
+                    records.append({
+                        'Mã chứng khoán': symbol, 'Tên doanh nghiệp': company_name,
+                        'Tên ngành': sector_name,
+                        'Loại báo cáo': 'Chỉ số thị trường, Định giá & Cổ tức',
+                        'Loại kỳ': 'Sự kiện cổ tức', 'Năm': year_val, 'Ngày kỳ': date_str,
+                        'Chỉ tiêu tiếng Việt': 'Lịch sử chia tách cổ phiếu (tỷ lệ tăng số cổ phiếu %)',
+                        'Giá trị': round(additional_pct, 6),
+                        '_raw_metric_label': 'Stock Splits', '_raw_period_date': date_str,
+                        '_source_url': f"https://finance.yahoo.com/quote/{symbol}.VN/history/",
+                        'Nguồn dữ liệu': 'Yahoo Finance via yfinance',
+                        'Nguồn đối chiếu': 'Chưa đối chiếu công bố VSDC/HOSE/doanh nghiệp',
+                        'Trạng thái kiểm tra': 'Sự kiện chia tách · chưa xác minh độc lập',
+                        'Số nguồn đối chiếu': 0,
+                        'Nhà cung cấp ghi nhận': 'Yahoo Finance',
+                        'URL nguồn': f"https://finance.yahoo.com/quote/{symbol}.VN/history/",
+                    })
+    except Exception:
+        pass
     return records
 
 def fetch_market_and_valuation_metrics(symbol, ticker_obj, balance_sheet_df):
@@ -3448,19 +3509,31 @@ def compute_derived_valuation_metrics(df):
             for (symbol, period_date), value in quote_prices_series.items()
             if np.isfinite(value) and float(value) > 0
         }
-        grp = d[d['Loại kỳ'].isin(['Năm', 'Quý'])]
+        grp = d[d['Loại kỳ'].isin(['Năm', 'Quý'])].copy()
         if grp.empty:
             return []
-        pivot = grp.pivot_table(index=['Mã chứng khoán', 'Loại kỳ', 'Ngày kỳ', 'Năm'],
+        # Match opening/closing balances only within the same reporting scope,
+        # accounting basis, currency and normalized unit. Missing metadata stays
+        # its own group so consolidated and separate accounts never blend.
+        scope_cols = [c for c in ('Phạm vi báo cáo', 'Chế độ kế toán',
+                                   'Đơn vị tiền tệ', 'Đơn vị chuẩn', 'Cơ sở kỳ',
+                                   'Ngày bắt đầu kỳ', 'Tình trạng điều chỉnh') if c in grp.columns]
+        for c in scope_cols:
+            grp[c] = grp[c].fillna('').astype(str).str.strip()
+        index_columns = ['Mã chứng khoán', 'Loại kỳ', 'Ngày kỳ', 'Năm'] + scope_cols
+        pivot = grp.pivot_table(index=index_columns,
                                 columns='Chỉ tiêu tiếng Việt', values='Giá trị số', aggfunc='first')
         if pivot.empty:
             return []
 
         def col(key):
+            values = np.full(len(pivot), np.nan, dtype=float)
             for name in VAL_METRIC_ALIASES[key]:
                 if name in pivot.columns:
-                    return pivot[name].to_numpy(dtype=float)
-            return np.full(len(pivot), np.nan, dtype=float)
+                    candidate = pd.to_numeric(pivot[name], errors='coerce').to_numpy(dtype=float)
+                    fill = ~np.isfinite(values) & np.isfinite(candidate)
+                    values[fill] = candidate[fill]
+            return values
 
         income = col('LNST')
         equity = col('VCSH')
@@ -3490,20 +3563,31 @@ def compute_derived_valuation_metrics(df):
         # provider, so skip quarterly ratios instead of silently mixing periods.
         annual_mask = np.array([str(period_type) == "Năm" for period_type in idx.get_level_values("Loại kỳ")])
         annual_balance = {}
-        for j, (sym, period_type, _date, year) in enumerate(idx):
+        for j, key in enumerate(idx):
+            sym, period_type, _date, year = key[:4]
+            scope_key = tuple(key[4:])
             if str(period_type) == "Năm":
-                annual_balance[(str(sym).upper(), int(year))] = (equity[j], assets[j])
+                try:
+                    annual_balance[(str(sym).upper(), int(year), scope_key)] = (equity[j], assets[j])
+                except (TypeError, ValueError):
+                    continue
         avg_equity = np.full(len(idx), np.nan, dtype=float)
         avg_assets = np.full(len(idx), np.nan, dtype=float)
-        for i, (sym, period_type, _date, year) in enumerate(idx):
+        for i, key in enumerate(idx):
+            sym, period_type, _date, year = key[:4]
+            scope_key = tuple(key[4:])
             if not annual_mask[i]:
                 continue
-            opening = annual_balance.get((str(sym).upper(), int(year) - 1))
-            if opening and np.isfinite(opening[0]) and np.isfinite(opening[1]) \
-                    and np.isfinite(equity[i]) and np.isfinite(assets[i]):
-                avg_equity[i] = (opening[0] + equity[i]) / 2.0
-                avg_assets[i] = (opening[1] + assets[i]) / 2.0
-        roe = np.array([_bounded_ratio(income[i], avg_equity[i], scale=100, abs_limit=300)
+            try:
+                opening = annual_balance.get((str(sym).upper(), int(year) - 1, scope_key))
+            except (TypeError, ValueError):
+                opening = None
+            if opening:
+                if np.isfinite(opening[0]) and np.isfinite(equity[i]):
+                    avg_equity[i] = (opening[0] + equity[i]) / 2.0
+                if np.isfinite(opening[1]) and np.isfinite(assets[i]):
+                    avg_assets[i] = (opening[1] + assets[i]) / 2.0
+        roe = np.array([_bounded_ratio(income[i], avg_equity[i], scale=100)
                         if annual_mask[i] else np.nan for i in range(len(idx))])
         roa = np.array([_bounded_ratio(income[i], avg_assets[i], scale=100, abs_limit=100)
                         if annual_mask[i] else np.nan for i in range(len(idx))])
@@ -3520,21 +3604,30 @@ def compute_derived_valuation_metrics(df):
                          for i in range(len(idx))])
 
         outputs = [('Lãi cơ bản trên cổ phiếu', eps, 2), ('Giá trị sổ sách mỗi cổ phiếu', bvps, 2),
-                   ('Lợi nhuận trên vốn chủ sở hữu', roe, 4), ('Lợi nhuận trên tổng tài sản', roa, 4),
+                   ('ROE tính từ LNST / VCSH bình quân', roe, 4), ('Lợi nhuận trên tổng tài sản', roa, 4),
                    ('Biên lợi nhuận ròng', net_margin, 4), ('Biên lợi nhuận gộp', gross_margin, 4),
                    ('Hệ số P/E cơ bản', pe, 4), ('Hệ số P/B', pb, 4), ('Vốn hóa thị trường', mcap, 0)]
         records = []
-        for i, (symbol, period_type, period_date, year) in enumerate(idx):
+        for i, key in enumerate(idx):
+            symbol, period_type, period_date, year = key[:4]
+            scope_values = dict(zip(scope_cols, key[4:]))
             company_name, sector_name = get_company_profile(symbol)
             for label, values, digits in outputs:
                 value = values[i]
                 if not np.isfinite(value):
                     continue
                 clean_value = int(round(float(value))) if digits == 0 else round(float(value), digits)
-                records.append({'Mã chứng khoán': symbol, 'Tên doanh nghiệp': company_name, 'Tên ngành': sector_name,
+                record = {'Mã chứng khoán': symbol, 'Tên doanh nghiệp': company_name, 'Tên ngành': sector_name,
                                 'Loại báo cáo': 'Chỉ số thị trường, Định giá & Cổ tức',
                                 'Loại kỳ': period_type, 'Năm': int(year), 'Ngày kỳ': period_date,
-                                'Chỉ tiêu tiếng Việt': label, 'Giá trị': clean_value})
+                                'Chỉ tiêu tiếng Việt': label, 'Giá trị': clean_value}
+                record.update(scope_values)
+                if label == 'ROE tính từ LNST / VCSH bình quân':
+                    record['Nguồn dữ liệu'] = SOURCE_REGISTRY['DERIVED']
+                    record['Nguồn đối chiếu'] = 'Công thức LNST / VCSH bình quân; cùng kỳ, cùng phạm vi/đơn vị'
+                    record['Trạng thái kiểm tra'] = 'Giá trị dẫn xuất · bình quân đầu-cuối năm'
+                    record['Mức độ tin cậy'] = 'E · công thức từ BCTC đã gắn nguồn'
+                records.append(record)
         print(f'  🧮 [v23] Đã tính {len(records):,} chỉ số; các tỷ lệ ngoài giới hạn đã bị loại.')
         return records
     except Exception as exc:
@@ -3809,7 +3902,8 @@ def main():
     if not df_clean.empty:
         derived_metric_labels = {
             'Lãi cơ bản trên cổ phiếu', 'Giá trị sổ sách mỗi cổ phiếu',
-            'Lợi nhuận trên vốn chủ sở hữu', 'Lợi nhuận trên tổng tài sản',
+            'Lợi nhuận trên vốn chủ sở hữu', 'ROE tính từ LNST / VCSH bình quân',
+            'Lợi nhuận trên tổng tài sản',
             'Biên lợi nhuận ròng', 'Biên lợi nhuận gộp', 'Hệ số P/E cơ bản',
             'Hệ số P/B', 'Vốn hóa thị trường',
         }
@@ -3832,7 +3926,7 @@ def main():
     if not df_clean.empty:
         derived = compute_derived_valuation_metrics(df_clean)
         if derived:
-            df_der = pd.DataFrame(derived)[STANDARD_COLUMNS]
+            df_der = pd.DataFrame(derived).reindex(columns=OUTPUT_COLUMNS)
             df_der["Nguồn dữ liệu"] = SOURCE_REGISTRY["DERIVED"]
             df_der["Nguồn đối chiếu"] = "Không áp dụng · chỉ số do FINEX tính"
             df_der["Thời điểm cào UTC"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -3840,9 +3934,23 @@ def main():
             df_der["Số nguồn đối chiếu"] = 0
             df_der["Nhà cung cấp ghi nhận"] = SOURCE_REGISTRY["DERIVED"]
             df_der["Mức độ tin cậy"] = "E · chỉ số tính toán"
+            roe_derived_mask = df_der["Chỉ tiêu tiếng Việt"].eq("ROE tính từ LNST / VCSH bình quân")
+            df_der.loc[roe_derived_mask, "Nguồn đối chiếu"] = (
+                "Công thức LNST / VCSH bình quân; cùng kỳ, cùng phạm vi/đơn vị"
+            )
+            df_der.loc[roe_derived_mask, "Trạng thái kiểm tra"] = (
+                "Giá trị dẫn xuất · bình quân đầu-cuối năm; chưa phải ROE do nguồn công bố"
+            )
+            df_der.loc[roe_derived_mask, "Mức độ tin cậy"] = (
+                "E · công thức từ BCTC đã gắn nguồn"
+            )
             df_all = pd.concat([df_clean.reindex(columns=OUTPUT_COLUMNS), df_der.reindex(columns=OUTPUT_COLUMNS)], ignore_index=True)
             # Dữ liệu nguồn đứng trước; chỉ số dẫn xuất chỉ bù khóa còn thiếu.
-            df_all = df_all.drop_duplicates(subset=['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt'], keep='first')
+            derived_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
+            derived_keys += [c for c in ('Phạm vi báo cáo', 'Chế độ kế toán', 'Đơn vị tiền tệ',
+                                          'Đơn vị chuẩn', 'Cơ sở kỳ', 'Ngày bắt đầu kỳ',
+                                          'Tình trạng điều chỉnh') if c in df_all.columns]
+            df_all = df_all.drop_duplicates(subset=derived_keys, keep='first')
             df_clean = df_all[OUTPUT_COLUMNS]
             print(f"  ✅ [BƯỚC 6.5] Gộp chỉ số dẫn xuất -> tổng {len(df_clean):,} dòng.")
 
