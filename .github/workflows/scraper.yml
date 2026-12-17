@@ -10,7 +10,7 @@
 # ✅ Danh sách HOSE tập trung tại phan_loai_nganh_hose.py; crawler và workflow cùng dùng một nguồn.
 # ✅ VN-INDEX: xác thực tối thiểu 20 phiên OHLC thật, không commit nếu dữ liệu quá cũ hoặc thiếu cột.
 # ✅ Giữ nguyên: bỏ VNDirect BCTC, quét Quý đa luồng, clean/verify, HF + Supabase
-# ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
+# ✅ LỊCH TỰ CHẠY: 18:00 giờ Việt Nam các ngày thường (11:00 UTC), sau giờ đóng cửa HOSE.
 # ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
 # ✅ Đọc danh mục mã từ phan_loai_nganh_hose.py.
 # ✅ Parquet giữ đầy đủ provenance; CSV luôn giữ nguồn/trạng thái và tự gọn tên/ngành/count khi gần giới hạn GitHub.
@@ -29,7 +29,7 @@ name: Financial Data Scraper Pipeline
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 17 * * *'   # 00:17 giờ Việt Nam (UTC+7)
+    - cron: '0 11 * * 1-5'   # 18:00 giờ Việt Nam, thứ Hai–thứ Sáu (UTC+7)
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
