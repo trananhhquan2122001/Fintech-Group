@@ -2565,12 +2565,35 @@ def _normalize_vnindex_ohlcv(raw):
 
 
 def fetch_market_indices():
-    """Lấy nến VN-Index từ nhiều nguồn và chỉ nhận nguồn có >=20 phiên OHLC hợp lệ."""
+    """Chọn nguồn VN-Index có phiên mới nhất; không dừng ở nguồn đủ số phiên nhưng cũ."""
     market_records = []
     history = pd.DataFrame()
     source_label = None
+    source_candidates = []
+    today_vn = pd.Timestamp.now(tz="Asia/Ho_Chi_Minh").normalize().tz_localize(None)
+    max_stale_calendar_days = 5
 
-    # Yahoo có thể trả một nến rời rạc dù ticker tồn tại; không dừng ở kết quả một dòng.
+    def add_candidate(label, candidate_history):
+        if candidate_history is None or len(candidate_history) < 20:
+            print(f"⚠️ [VN-INDEX] {label}: thiếu 20 phiên OHLC hợp lệ; bỏ qua.")
+            return
+        last_date = pd.Timestamp(candidate_history.index.max()).normalize()
+        stale_days = int((today_vn - last_date).days)
+        if stale_days < 0:
+            print(f"⚠️ [VN-INDEX] {label}: ngày mới nhất ở tương lai ({last_date.date()}); bỏ qua.")
+            return
+        print(f"ℹ️ [VN-INDEX] {label}: {len(candidate_history):,} phiên; mới nhất {last_date.date()} ({stale_days} ngày).")
+        if stale_days > max_stale_calendar_days:
+            print(f"⚠️ [VN-INDEX] {label}: dữ liệu cũ quá {max_stale_calendar_days} ngày; bỏ qua.")
+            return
+        label_lower = label.casefold()
+        priority = (40 if "dchart" in label_lower else
+                    35 if "tcbs openapi" in label_lower else
+                    30 if "tcbs legacy" in label_lower else
+                    20 if "yahoo" in label_lower else 10)
+        source_candidates.append((last_date, priority, label, candidate_history))
+
+    # Thử tất cả nguồn: Yahoo đủ 20 phiên nhưng có thể chậm phiên mới nhất.
     for candidate in ("^VNINDEX.VN", "^VNINDEX"):
         try:
             # Để yfinance tự tạo session tương thích curl_cffi; session=requests.Session() toàn cục chỉ dùng cho nguồn HTTP khác.
@@ -2579,10 +2602,7 @@ def fetch_market_indices():
                 raise_errors=True,
             )
             candidate_history = _normalize_vnindex_ohlcv(raw)
-            print(f"ℹ️ [VN-INDEX] Yahoo {candidate}: {len(candidate_history):,} phiên OHLC hợp lệ.")
-            if len(candidate_history) >= 20:
-                history, source_label = candidate_history, f"Yahoo Finance {candidate}"
-                break
+            add_candidate(f"Yahoo Finance {candidate}", candidate_history)
         except Exception as exc:
             print(f"⚠️ [VN-INDEX] Yahoo {candidate}: {type(exc).__name__}: {str(exc)[:160]}")
 
@@ -2626,15 +2646,11 @@ def fetch_market_indices():
                                 {"ticker":"VNINDEX", "type":"index", "resolution":"D", "to":end_epoch, "countBack":400},
                                 {"Authorization":f"Bearer {tcbs_key}"}))
     for label, url, params, extra_headers in tcbs_sources:
-        if not history.empty:
-            break
         try:
             response = requests.get(url, params=params, headers={"User-Agent":"Mozilla/5.0", "Accept":"application/json", **extra_headers}, timeout=(5, 15))
             response.raise_for_status()
             candidate_history = parse_bars(response.json())
-            print(f"ℹ️ [VN-INDEX] {label}: {len(candidate_history):,} phiên OHLC hợp lệ.")
-            if len(candidate_history) >= 20:
-                history, source_label = candidate_history, label
+            add_candidate(label, candidate_history)
         except Exception as exc:
             print(f"⚠️ [VN-INDEX] {label}: {type(exc).__name__}: {str(exc)[:180]}")
 
@@ -2644,8 +2660,6 @@ def fetch_market_indices():
         ("VNDirect dchart", "https://dchart-api.vndirect.com.vn/dchart/history", {"resolution":"D", "symbol":"VNINDEX", "from":start_epoch, "to":end_epoch}),
     ]
     for label, url, params in vndirect_sources:
-        if not history.empty:
-            break
         try:
             response = requests.get(url, params=params, headers={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36", "Accept":"application/json, text/plain, */*", "Origin":"https://dstock.vndirect.com.vn", "Referer":"https://dstock.vndirect.com.vn/"}, timeout=(5, 12))
             response.raise_for_status()
@@ -2653,16 +2667,26 @@ def fetch_market_indices():
             if isinstance(payload, dict) and payload.get("s") == "no_data":
                 raise RuntimeError("API phản hồi no_data")
             candidate_history = parse_bars(payload)
-            print(f"ℹ️ [VN-INDEX] {label}: {len(candidate_history):,} phiên OHLC hợp lệ.")
-            if len(candidate_history) >= 20:
-                history, source_label = candidate_history, label
+            add_candidate(label, candidate_history)
         except Exception as exc:
             print(f"⚠️ [VN-INDEX] {label}: {type(exc).__name__}: {str(exc)[:180]}")
-    if len(history) < 20:
-        print(f"❌ [VN-INDEX] Không có nguồn nào trả đủ 20 phiên OHLC; chỉ nhận {len(history)} phiên. Không ghi dữ liệu giả.")
-        return market_records
+    if not source_candidates:
+        raise RuntimeError(
+            "VN-INDEX không có nguồn nào trả tối thiểu 20 phiên và phiên mới nhất không cũ quá "
+            f"{max_stale_calendar_days} ngày. Dừng xuất bản để không đẩy dữ liệu thị trường cũ như mới."
+        )
 
-    print(f"✅ [VN-INDEX] Dùng {source_label}, {len(history):,} phiên; mới nhất {history.index.max().date()}.")
+    latest_available_date = max(item[0] for item in source_candidates)
+    freshest = [item for item in source_candidates if item[0] == latest_available_date]
+    _, _, source_label, history = max(freshest, key=lambda item: item[1])
+    same_day_closes = [float(item[3]["close"].iloc[-1]) for item in freshest]
+    if len(same_day_closes) > 1 and max(same_day_closes) - min(same_day_closes) > 1.0:
+        print(
+            "⚠️ [VN-INDEX] Nguồn cùng ngày lệch giá đóng cửa "
+            f"{max(same_day_closes) - min(same_day_closes):.2f} điểm; dùng nguồn ưu tiên {source_label}."
+        )
+
+    print(f"✅ [VN-INDEX] Dùng nguồn mới nhất {source_label}, {len(history):,} phiên; phiên {history.index.max().date()}.")
     metric_columns = [
         ("open", "Giá mở cửa"), ("high", "Giá cao nhất"),
         ("low", "Giá thấp nhất"), ("close", "Giá đóng cửa"),
