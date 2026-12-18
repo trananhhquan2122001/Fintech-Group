@@ -162,17 +162,14 @@ jobs:
           df = pd.read_csv(csv_path, low_memory=False)
           cols = list(df.columns)
 
-          import re
-          with open('main.py', 'r', encoding='utf-8') as f:
-              main_source = f.read()
-          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
-          if not ticker_match:
-              raise RuntimeError('Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
-          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
-          ticker_set = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
-          if not ticker_set:
-              raise RuntimeError('Danh sách raw_tickers trong main.py rỗng')
-          tickers = sorted(ticker_set)
+          # main.py hiện lấy universe từ mô-đun ngành; đọc cùng nguồn chuẩn,
+          # không dùng regex tìm danh sách đã được chuyển khỏi main.py.
+          from phan_loai_nganh_hose import HOSE_TICKERS_120
+          tickers = sorted({str(t).strip().upper() for t in HOSE_TICKERS_120 if str(t).strip()})
+          if len(tickers) != 120:
+              raise RuntimeError(
+                  f'Universe HOSE phải có đúng 120 mã duy nhất; nhận {len(tickers)}.'
+              )
           print(f'🎯 Quét Quý đa luồng cho {len(tickers)} mã trong danh sách chính...')
 
           meta_map = {}
@@ -503,14 +500,14 @@ jobs:
 
           # Giữ nguyên biểu diễn gốc của Giá trị để chuẩn hóa chuỗi cuối mà không tự thêm .0.
           df = pd.read_csv(csv_path, low_memory=False, dtype={'Giá trị': 'string'})
-          with open('main.py', 'r', encoding='utf-8') as f:
-              main_source = f.read()
-          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
-          if not ticker_match:
-              print('❌ Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
-              sys.exit(1)
-          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
-          expected_tickers = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
+          # Dùng đúng danh mục mà crawler import; tránh lệch khi danh sách
+          # đã được tách khỏi main.py sang mô-đun phân loại HOSE.
+          from phan_loai_nganh_hose import HOSE_TICKERS_120
+          expected_tickers = {str(t).strip().upper() for t in HOSE_TICKERS_120 if str(t).strip()}
+          if len(expected_tickers) != 120:
+              raise RuntimeError(
+                  f'Universe HOSE phải có đúng 120 mã duy nhất; nhận {len(expected_tickers)}.'
+              )
           required = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt', 'Giá trị']
           missing = [c for c in required if c not in df.columns]
           if missing:
