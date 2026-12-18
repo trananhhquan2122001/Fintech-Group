@@ -1,18 +1,21 @@
 # ============================================================================
-# Financial Data Scraper Pipeline — v25.9 (HOSE MODULES + SCOPE-AWARE DEDUP)
+# Financial Data Scraper Pipeline — v25.6 (READABLE SHEETS EXPORT)
 # ============================================================================
-# ✅ Đồng bộ main.py v25.9: khử trùng theo phạm vi/đơn vị, gắn cờ chênh lệch giữa nguồn.
+# ✅ v25.5: loại dòng thiếu khóa/nhãn/giá trị, bỏ cột rỗng do file nguồn tạo ra;
+#    ô Nguồn đối chiếu ghi rõ chưa có nguồn độc lập thay vì để trắng. Giữ số 0 hợp lệ.
+# ✅ v25.6: tạo thêm XLSX đã đặt độ rộng cột/ngắt dòng để đọc trên Google Sheets;
+#    chỉ tải dưới dạng Actions artifact, không thêm file thứ ba vào data/ trên GitHub.
 # ✅ FIX 1: cloudscraper>=1.2.72 KHÔNG TỒN TẠI trên PyPI -> chốt ==1.2.71 (bản cao nhất)
 # ✅ FIX 2: exit 128 "HEAD~1 unknown revision" -> fetch-depth: 0 + guard rev-parse
 #           + bỏ git-auto-commit-action, dùng git thuần (chỉ commit đúng 2 file)
 # ✅ FIX 3: chặn pandas 3.x (<3) + numpy <2.3 để đúng tuyến code đã kiểm chứng
 # ✅ FIX 4: Supabase sync batch 800 -> 200 + retry + đổi client (hết ConnectionTerminated)
-# ✅ Danh sách HOSE tập trung tại phan_loai_nganh_hose.py; crawler và workflow cùng dùng một nguồn.
+# ✅ FIX 5: vũ trụ mã lấy trực tiếp từ main.py; quality gate động 95% (122 mã -> tính tự động từ danh sách main.py), báo rõ mã thiếu
 # ✅ VN-INDEX: xác thực tối thiểu 20 phiên OHLC thật, không commit nếu dữ liệu quá cũ hoặc thiếu cột.
 # ✅ Giữ nguyên: bỏ VNDirect BCTC, quét Quý đa luồng, clean/verify, HF + Supabase
-# ✅ LỊCH TỰ CHẠY: 18:00 giờ Việt Nam các ngày thường (11:00 UTC), sau giờ đóng cửa HOSE.
+# ✅ LỊCH TỰ CHẠY: 00:17 mỗi ngày theo giờ Việt Nam (17:17 UTC), tránh đúng đầu giờ UTC.
 # ✅ Chạy nối hàng đợi thay vì hủy lượt đang cào; vẫn có thể chạy thủ công bằng workflow_dispatch.
-# ✅ Đọc danh mục mã từ phan_loai_nganh_hose.py.
+# ✅ Đọc danh mục từ raw_tickers (bản cũ) hoặc HOSE_TICKERS_120 (crawler v24.4/v24.5).
 # ✅ Parquet giữ đầy đủ provenance; CSV luôn giữ nguồn/trạng thái và tự gọn tên/ngành/count khi gần giới hạn GitHub.
 # ✅ Supabase mặc định nhận 9 cột schema chuẩn; có thể bật lưu provenance sau khi áp dụng SQL migration.
 # ✅ CSV giữ số nguyên VND không có đuôi .0; số có phần lẻ giữ dấu chấm và phần lẻ thật. Parquet vẫn là số để tính toán.
@@ -29,7 +32,7 @@ name: Financial Data Scraper Pipeline
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 11 * * 1-5'   # 18:00 giờ Việt Nam, thứ Hai–thứ Sáu (UTC+7)
+    - cron: '17 17 * * *'   # 00:17 giờ Việt Nam (UTC+7)
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -90,12 +93,6 @@ jobs:
             "cloudscraper==1.2.71"
           echo "📦 Đã cài:"
           pip list | grep -Ei "^(yfinance|pandas|numpy|pyarrow|httpx|supabase|cloudscraper|huggingface-hub|tenacity|pymupdf) "
-
-      - name: Check FINEX module connections
-        run: |
-          set -e
-          python -m py_compile main.py community_data.py kiem_tra_du_lieu_dau_vao.py phan_loai_nganh_hose.py phan_loai_lam_sach_penman.py
-          python -c "from community_data import load_approved_contributions; from kiem_tra_du_lieu_dau_vao import validate_input_dataframe; from phan_loai_nganh_hose import HOSE_TICKERS_120, HOSE_TICKER_SET; from phan_loai_lam_sach_penman import clean_and_classify; assert len(HOSE_TICKERS_120) == 120 and len(HOSE_TICKER_SET) == 120; print('✅ Community, input, HOSE-120 and Penman modules import correctly')"
 
       # ==========================================
       # 1. Diagnostic nhanh các nguồn
@@ -165,10 +162,17 @@ jobs:
           df = pd.read_csv(csv_path, low_memory=False)
           cols = list(df.columns)
 
-          from phan_loai_nganh_hose import HOSE_TICKERS_120
-          tickers = sorted(set(HOSE_TICKERS_120))
-          if len(tickers) != 120:
-              raise RuntimeError(f'Danh sách HOSE cần đúng 120 mã duy nhất; nhận {len(tickers)}')
+          import re
+          with open('main.py', 'r', encoding='utf-8') as f:
+              main_source = f.read()
+          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
+          if not ticker_match:
+              raise RuntimeError('Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
+          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
+          ticker_set = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
+          if not ticker_set:
+              raise RuntimeError('Danh sách raw_tickers trong main.py rỗng')
+          tickers = sorted(ticker_set)
           print(f'🎯 Quét Quý đa luồng cho {len(tickers)} mã trong danh sách chính...')
 
           meta_map = {}
@@ -207,7 +211,7 @@ jobs:
                           series = tbl[col_dt].dropna()
                           for item_label, val in series.items():
                               v_num = pd.to_numeric(val, errors='coerce')
-                              if pd.isna(v_num) or not np.isfinite(float(v_num)) or float(v_num) == 0:
+                              if pd.isna(v_num) or not np.isfinite(float(v_num)):
                                   continue
                               metric_vn = finex_dictionary.force_vietnamese_label(str(item_label).strip(), rep_name)
                               if not metric_vn:
@@ -343,19 +347,6 @@ jobs:
           missing_columns = [c for c in required_keys if c not in df.columns]
           if missing_columns:
               raise RuntimeError(f'CSV thiếu cột bắt buộc sau làm sạch: {missing_columns}')
-          # Keep this workflow gate consistent with main.py Tier 1: a zero on
-          # a financial-statement line is omitted from the export. Zero market
-          # observations (for example index volume) remain valid.
-          report_text = df['Loại báo cáo'].fillna('').astype(str).str.casefold()
-          is_statement = report_text.str.contains(
-              r'bảng cân đối|kết quả kinh doanh|lưu chuyển tiền', regex=True, na=False
-          )
-          numeric_for_zero_gate = pd.to_numeric(df['Giá trị'], errors='coerce')
-          zero_statement = is_statement & numeric_for_zero_gate.eq(0)
-          removed_zero_statement = int(zero_statement.sum())
-          if removed_zero_statement:
-              df = df.loc[~zero_statement].copy()
-              print(f'🧹 Đồng bộ cổng main.py: loại {removed_zero_statement:,} dòng BCTC có giá trị 0.')
           empty_tokens = {'', 'nan', 'none', 'null', 'n/a', 'na', '-', '--', 'undefined'}
           complete = pd.Series(True, index=df.index)
           for col in required_keys[:-1]:
@@ -381,7 +372,7 @@ jobs:
 
           csv_mb = os.path.getsize(csv_path) / 1024 / 1024
           pq_mb  = os.path.getsize(pq_path) / 1024 / 1024 if os.path.exists(pq_path) else 0
-          print(f'🧹 Làm sạch: {before_rows:,} -> {after_rows:,} dòng | BCTC giá trị 0 đã loại | ô đối chiếu rỗng=0 | CSV: {csv_mb:.2f} MB | Parquet: {pq_mb:.2f} MB')
+          print(f'🧹 Làm sạch: {before_rows:,} -> {after_rows:,} dòng | dòng thiếu khóa=0 | ô đối chiếu rỗng=0 | số 0 hợp lệ được giữ | CSV: {csv_mb:.2f} MB | Parquet: {pq_mb:.2f} MB')
           PYEOF
 
       # ==========================================
@@ -512,10 +503,14 @@ jobs:
 
           # Giữ nguyên biểu diễn gốc của Giá trị để chuẩn hóa chuỗi cuối mà không tự thêm .0.
           df = pd.read_csv(csv_path, low_memory=False, dtype={'Giá trị': 'string'})
-          from phan_loai_nganh_hose import HOSE_TICKERS_120
-          expected_tickers = set(HOSE_TICKERS_120)
-          if len(expected_tickers) != 120:
-              raise RuntimeError(f'Universe HOSE cần đúng 120 mã duy nhất; nhận {len(expected_tickers)}')
+          with open('main.py', 'r', encoding='utf-8') as f:
+              main_source = f.read()
+          ticker_match = re.search(r'(?ms)^\s*(?:raw_tickers|HOSE_TICKERS_120)\s*=\s*(?:\[(.*?)^\s*\]|\((.*?)^\s*\))', main_source)
+          if not ticker_match:
+              print('❌ Không đọc được raw_tickers hoặc HOSE_TICKERS_120 từ main.py')
+              sys.exit(1)
+          ticker_body = ticker_match.group(1) if ticker_match.group(1) is not None else ticker_match.group(2)
+          expected_tickers = set(re.findall(r"['\"]([A-Z0-9]+)['\"]", ticker_body))
           required = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt', 'Giá trị']
           missing = [c for c in required if c not in df.columns]
           if missing:
@@ -532,9 +527,8 @@ jobs:
               df['Năm'] = year_text_for_rows
 
           # Drop genuinely empty/malformed records, including 0 placeholders
-          # with no ticker, statement, period, date, or metric. BCTC zero rows
-          # have already been omitted by the shared gate above; valid zeroes
-          # outside statements (such as an index's zero volume) remain allowed.
+          # with no ticker, statement, period, date, or metric. Keep a reported
+          # zero when it is attached to a complete financial-statement row.
           row_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
           placeholder_tokens = {'', 'nan', 'none', 'null', 'n/a', 'na', '-', '--', 'undefined'}
           missing_key = pd.Series(False, index=df.index)
@@ -550,7 +544,7 @@ jobs:
               numeric_values = numeric_values.loc[~empty_or_bad]
           print(f'🧹 Dòng rỗng/không hợp lệ bị loại: {removed_bad_rows:,}; trong đó 0 placeholder: {blank_zero_rows:,}.')
           valid_zero_rows = int(numeric_values.eq(0).sum())
-          print(f'ℹ️ Còn {valid_zero_rows:,} số 0 ngoài BCTC, ví dụ khối lượng bằng 0; các dòng BCTC giá trị 0 đã bị loại.')
+          print(f'ℹ️ Giữ {valid_zero_rows:,} số 0 có đủ mã, kỳ, ngày và chỉ tiêu; không tự coi số 0 thật là ô trống.')
 
           # Không để trống provenance: ghi rõ các dòng cũ chưa rõ nguồn, không gán nguồn giả.
           for column, default in (
@@ -613,11 +607,7 @@ jobs:
               df.loc[quarter_mismatch, 'Trạng thái kiểm tra'] = notes.map(lambda x: f'{x}; {note}' if x.strip() else note)
           print(f'🗓️ Chuẩn hóa {normalized_quarter_count:,} nhãn Quý 1–4 có ngày kỳ khớp; gắn cờ {int(quarter_mismatch.sum()):,} dòng không khớp.')
 
-          dedup_keys = [
-              'Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Năm', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt',
-              'Phạm vi báo cáo', 'Chế độ kế toán', 'Đơn vị tiền tệ', 'Đơn vị chuẩn',
-              'Cơ sở kỳ', 'Ngày bắt đầu kỳ', 'Tình trạng điều chỉnh',
-          ]
+          dedup_keys = ['Mã chứng khoán', 'Loại báo cáo', 'Loại kỳ', 'Ngày kỳ', 'Chỉ tiêu tiếng Việt']
           dedup_keys = [column for column in dedup_keys if column in df.columns]
           before_dedup = len(df)
           # If the same normalized period has conflicting values, keep the
@@ -642,7 +632,7 @@ jobs:
           duplicate_rows = int(df.duplicated(subset=dedup_keys, keep='first').sum())
           df = df.drop(columns=['_dedupe_value'])
           df = df.drop_duplicates(subset=dedup_keys, keep='first')
-          print(f'🌐 Cổng từ điển/kỳ: chuẩn hóa {translated_count:,} nhãn; loại {rejected_count:,} nhãn; chuẩn hóa {normalized_quarter_count:,} quý; gộp {duplicate_rows:,} dòng trùng cùng kỳ/phạm vi/đơn vị; xung đột giá trị={int(conflict_winner.sum()):,}.')
+          print(f'🌐 Cổng từ điển/kỳ: chuẩn hóa {translated_count:,} nhãn; loại {rejected_count:,} nhãn; chuẩn hóa {normalized_quarter_count:,} quý; gộp {duplicate_rows:,} dòng trùng; xung đột giá trị={int(conflict_winner.sum()):,}.')
 
           total = len(df)
           tickers = df['Mã chứng khoán'].nunique() if 'Mã chứng khoán' in df.columns else 0
@@ -801,10 +791,10 @@ jobs:
           # Keep core data + source/status. The Parquet file remains the full
           # audit record when GitHub's CSV size cap requires optional columns out.
           compact_drop_groups = [
-              ['Tên doanh nghiệp', 'Số nguồn đối chiếu'],
+              ['Tên doanh nghiệp', 'Tên ngành', 'Số nguồn đối chiếu'],
               ['Phạm vi báo cáo', 'Chế độ kế toán', 'Đơn vị tiền tệ', 'Đơn vị gốc',
                'Phiên bản BCTC', 'Ngày công bố', 'Ngày kiểm toán', 'Kiểm toán viên',
-               'Ý kiến kiểm toán', 'Mã tài liệu', 'Mã chỉ tiêu nguồn', 'SHA256 tài liệu', 'Link báo cáo gốc'],
+               'Ý kiến kiểm toán', 'Mã tài liệu', 'SHA256 tài liệu', 'Link báo cáo gốc'],
               ['Nhãn nguồn nguyên bản', 'Mã chỉ tiêu nguồn', 'Kỳ nguồn',
                'Nhà cung cấp ghi nhận', 'URL nguồn', 'Mức độ tin cậy'],
           ]
@@ -900,118 +890,193 @@ jobs:
             exit 0
           fi
           git commit -m "Auto-update FINEX Dataset $(date -u +'%Y-%m-%d %H:%M UTC') [skip ci]" --no-verify
-          git pull --rebase origin "${GITHUB_REF_NAME}" || true
+          git pull --rebase origin "${GITHUB_REF_NAME}"
           git push origin HEAD:"${GITHUB_REF_NAME}"
           echo "✅ Đã push đúng 2 file data chính; các file phụ trong data/ đã được xóa khỏi repository."
 
-      # ==========================================
-      # Build compact Penman Parquet after quarterly merge; avoid oversized SQLite uploads.
-      # ==========================================
-      - name: Build final Penman financial database
-        run: |
-          set -e
-          python << 'PYEOF'
-          from pathlib import Path
-          import pandas as pd
-          from phan_loai_nganh_hose import HOSE_TICKERS_120
-          from phan_loai_lam_sach_penman import clean_and_classify
-
-          parquet = Path('data/vietnam_stock_database.parquet')
-          if not parquet.is_file():
-              raise FileNotFoundError(parquet)
-          source = pd.read_parquet(parquet)
-          clean, audit = clean_and_classify(source, expected_tickers=set(HOSE_TICKERS_120))
-          output = Path('quality_artifacts')
-          output.mkdir(parents=True, exist_ok=True)
-          clean_path = output / 'finex_penman_clean.parquet'
-          audit_path = output / 'bctc_penman_audit.csv'
-          clean.to_parquet(clean_path, index=False, compression='zstd')
-          audit.to_csv(audit_path, index=False, encoding='utf-8-sig')
-          if not clean_path.is_file() or clean_path.stat().st_size == 0:
-              raise RuntimeError('Không tạo được Parquet Penman đã nén.')
-          print(f"✅ Penman Parquet: {len(clean):,} dòng; {clean_path.stat().st_size / 1024 / 1024:.1f} MiB (Zstandard).")
-          print(f"✅ Audit: {len(audit):,} sự kiện; {audit_path.stat().st_size / 1024:.1f} KiB.")
-          PYEOF
-
-      # ==========================================
-      # 5. Upload HuggingFace (retry 3 lần)
-      # ==========================================
-      - name: Push to HuggingFace
+      # Publish Parquet ngay sau GitHub push để app không chờ bước XLSX/Artifacts.
+      - name: Push and verify Parquet on HuggingFace immediately
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           set -e
           python << 'PYEOF'
-          from huggingface_hub import HfApi
-          from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
+          import hashlib
           import os
+          from pathlib import Path
+          import subprocess
+          from huggingface_hub import HfApi, hf_hub_download
+          from tenacity import retry, stop_after_attempt, wait_exponential
 
-          def is_transient_hub_error(exc):
-              response = getattr(exc, 'response', None)
-              status = getattr(response, 'status_code', None)
-              if status is not None:
-                  # 4xx (including 403 quota) is deterministic; never resend a large file.
-                  return status in (408, 425, 429) or status >= 500
-              name = type(exc).__name__.casefold()
-              return any(token in name for token in ('timeout', 'connection', 'network', 'protocol', 'eof'))
+          repo_id = 'trananhquan2001/trananhquan-terminal'
+          path_in_repo = 'du_lieu/dulieu_hang_ngay.parquet'
+          token = os.environ.get('HF_TOKEN', '').strip()
+          if not token:
+              raise RuntimeError('Thiếu GitHub Actions secret HF_TOKEN; không thể đồng bộ Hugging Face.')
+          local_path = Path('data/vietnam_stock_database.parquet')
+          if not local_path.is_file() or local_path.stat().st_size < 12:
+              raise RuntimeError(f'Parquet đầu ra không tồn tại hoặc quá nhỏ: {local_path}')
 
-          file_path = 'data/vietnam_stock_database.parquet'
-          if not os.path.exists(file_path):
-              raise FileNotFoundError(file_path)
+          def sha256(path):
+              digest = hashlib.sha256()
+              with open(path, 'rb') as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                      digest.update(chunk)
+              return digest.hexdigest()
 
-          api = HfApi(token=os.environ['HF_TOKEN'])
+          expected_hash = sha256(local_path)
 
-          @retry(retry=retry_if_exception(is_transient_hub_error), stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30), reraise=True)
-          def upload():
-              print('⬆️ Uploading to HuggingFace Space...')
-              api.upload_file(
-                  path_or_fileobj=file_path,
-                  path_in_repo='du_lieu/dulieu_hang_ngay.parquet',
-                  repo_id='trananhquan2001/trananhquan-terminal',
+          # Không đẩy HF nếu nhánh GitHub chưa nhận đúng file của lượt cào này.
+          branch = os.environ.get('GITHUB_REF_NAME', '').strip()
+          if not branch:
+              raise RuntimeError('Thiếu GITHUB_REF_NAME; không xác định được nhánh GitHub cần đối chiếu.')
+          if branch != 'main':
+              raise RuntimeError(
+                  f'Workflow đang chạy trên nhánh {branch!r}; Hugging Face app đọc nhánh main. '
+                  'Chạy đồng bộ từ nhánh main để hai nơi dùng cùng một bản dữ liệu.'
+              )
+          subprocess.run(['git', 'fetch', 'origin', branch], check=True)
+          remote_bytes = subprocess.check_output(
+              ['git', 'show', f'origin/{branch}:data/vietnam_stock_database.parquet']
+          )
+          remote_hash = hashlib.sha256(remote_bytes).hexdigest()
+          if remote_hash != expected_hash:
+              raise RuntimeError(
+                  'Parquet trên GitHub chưa khớp đầu ra lượt cào; dừng trước khi đẩy Hugging Face. '
+                  f'local={expected_hash}, github={remote_hash}'
+              )
+          print(f'✅ GitHub Parquet khớp đầu ra lượt cào: {remote_hash}')
+
+          api = HfApi(token=token)
+
+          @retry(stop=stop_after_attempt(3),
+                 wait=wait_exponential(multiplier=1, min=2, max=20),
+                 reraise=True)
+          def upload_latest_parquet():
+              return api.upload_file(
+                  path_or_fileobj=str(local_path),
+                  path_in_repo=path_in_repo,
+                  repo_id=repo_id,
                   repo_type='space',
+                  commit_message='Sync FINEX Parquet after GitHub crawler',
               )
 
-          upload()
-          print('✅ HuggingFace dataset Parquet upload thành công')
+          commit = upload_latest_parquet()
+          print(f'✅ Đã gửi Parquet lên Space; commit={getattr(commit, "oid", "accepted")}')
 
-          @retry(retry=retry_if_exception(is_transient_hub_error), stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=3, max=30), reraise=True)
-          def upload_quality_file(local, remote):
-              if not os.path.isfile(local):
-                  raise FileNotFoundError(f'Không tìm thấy artifact cần tải lên: {local}')
-              print(f'⬆️ Upload artifact: {local} -> {remote}')
-              # Khởi tạo client mới mỗi lượt để tránh giữ trạng thái HTTP lỗi.
-              client = HfApi(token=os.environ['HF_TOKEN'])
-              return client.upload_file(
-                  path_or_fileobj=local,
-                  path_in_repo=remote,
-                  repo_id='trananhquan2001/trananhquan-terminal',
+          @retry(stop=stop_after_attempt(6),
+                 wait=wait_exponential(multiplier=1, min=2, max=20),
+                 reraise=True)
+          def verify_remote_copy():
+              remote_path = hf_hub_download(
+                  repo_id=repo_id,
+                  filename=path_in_repo,
                   repo_type='space',
+                  revision='main',
+                  token=token,
+                  force_download=True,
               )
+              actual_hash = sha256(remote_path)
+              if actual_hash != expected_hash:
+                  raise RuntimeError(
+                      f'Parquet trên Hugging Face chưa khớp: local={expected_hash}, remote={actual_hash}'
+                  )
+              return remote_path
 
-          for local, remote in (
-              ('quality_artifacts/finex_penman_clean.parquet', 'du_lieu/finex_quality/finex_penman_clean.parquet'),
-              ('quality_artifacts/bctc_penman_audit.csv', 'du_lieu/finex_quality/bctc_penman_audit.csv'),
-          ):
-              if os.path.isfile(local):
-                  try:
-                      upload_quality_file(local, remote)
-                      print(f'✅ Đã lưu {local} lên {remote}')
-                  except Exception as exc:
-                      message = str(exc)
-                      if 'storage limit reached' in message.casefold():
-                          raise RuntimeError(
-                              f'Hugging Face Space đã chạm giới hạn dung lượng khi lưu {local}. '
-                              'Bản SQLite 1.28 GB đã được thay bằng Parquet nén; nếu lỗi còn lặp lại, '
-                              'cần dọn artifact cũ trong Space hoặc giảm dung lượng kho trước khi chạy lại. '
-                              f'Đường dẫn: {remote}. Lỗi: {type(exc).__name__}: {exc}'
-                          ) from exc
-                      raise RuntimeError(
-                          f'Không tải được artifact {local} lên Space '
-                          'trananhquan2001/trananhquan-terminal sau tối đa 3 lần thử mạng. '
-                          'Parquet chính đã được tải; hãy kiểm tra HF_TOKEN có quyền ghi Space '
-                          f'và xem lại đường dẫn đích {remote}. Lỗi cuối: {type(exc).__name__}: {exc}'
-                      ) from exc
+          verified_path = verify_remote_copy()
+          print(f'✅ Xác minh SHA-256 Parquet GitHub-runner = Hugging Face: {expected_hash}')
+          print(f'📄 Remote file đã tải kiểm tra: {verified_path}')
           PYEOF
+
+      # ==========================================
+      # 4b. Tạo bản XLSX dễ đọc; tệp chỉ là artifact tải xuống, không commit vào data/.
+      # ==========================================
+      - name: Build readable spreadsheet artifact
+        run: |
+          set -e
+          python << 'PYEOF'
+          import csv
+          from pathlib import Path
+          from openpyxl import Workbook
+          from openpyxl.cell import WriteOnlyCell
+          from openpyxl.styles import Alignment, Font, PatternFill
+          from openpyxl.utils import get_column_letter
+
+          source = Path('data/vietnam_stock_database_tong_hop.csv')
+          output = Path('artifacts/vietnam_stock_database_tong_hop_readable.xlsx')
+          if not source.is_file():
+              raise FileNotFoundError(f'Không có CSV để tạo XLSX: {source}')
+          output.parent.mkdir(parents=True, exist_ok=True)
+
+          wb = Workbook(write_only=True)
+          ws = wb.create_sheet('FINEX Data')
+          ws.freeze_panes = 'A2'
+          ws.sheet_view.showGridLines = False
+          header_fill = PatternFill('solid', fgColor='233B50')
+          header_font = Font(name='Arial', size=10, bold=True, color='FFFFFF')
+          body_font = Font(name='Arial', size=10, color='1F2937')
+          header_alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+          wrap_alignment = Alignment(vertical='top', wrap_text=True)
+          plain_alignment = Alignment(vertical='top')
+          widths = {
+              'Mã chứng khoán': 16, 'Tên doanh nghiệp': 34, 'Tên ngành': 30,
+              'Loại báo cáo': 30, 'Loại kỳ': 12, 'Năm': 10, 'Ngày kỳ': 14,
+              'Chỉ tiêu tiếng Việt': 66, 'Giá trị': 24, 'Nguồn dữ liệu': 28,
+              'Nguồn đối chiếu': 42, 'Trạng thái kiểm tra': 42,
+          }
+
+          with source.open('r', encoding='utf-8-sig', newline='') as f:
+              reader = csv.DictReader(f)
+              headers = reader.fieldnames or []
+              if not headers:
+                  raise RuntimeError('CSV không có tiêu đề cột.')
+              for idx, title in enumerate(headers, start=1):
+                  col = get_column_letter(idx)
+                  ws.column_dimensions[col].width = widths.get(title, 26)
+                  cell = WriteOnlyCell(ws, value=title)
+                  cell.font = header_font
+                  cell.fill = header_fill
+                  cell.alignment = header_alignment
+                  cell.data_type = 's'
+                  if idx == 1:
+                      header = [cell]
+                  else:
+                      header.append(cell)
+              ws.append(header)
+              ws.row_dimensions[1].height = 32
+
+              count = 0
+              for row in reader:
+                  cells = []
+                  for title in headers:
+                      value = row.get(title, '') or ''
+                      # Keep amounts as exact text: Excel would round values
+                      # beyond 15 significant digits if stored as numeric.
+                      cell = WriteOnlyCell(ws, value=str(value))
+                      cell.font = body_font
+                      cell.alignment = wrap_alignment if title in {
+                          'Chỉ tiêu tiếng Việt', 'Nguồn đối chiếu', 'Trạng thái kiểm tra',
+                          'Tên doanh nghiệp', 'Tên ngành', 'Loại báo cáo',
+                      } else plain_alignment
+                      cell.data_type = 's'
+                      cells.append(cell)
+                  ws.append(cells)
+                  count += 1
+              if count == 0:
+                  raise RuntimeError('CSV không có dòng dữ liệu.')
+              ws.auto_filter.ref = f'A1:{get_column_letter(len(headers))}{count + 1}'
+
+          wb.save(output)
+          print(f'✅ XLSX dễ đọc: {count:,} dòng; cột nhãn/đối chiếu đã bật xuống dòng; lưu tại {output}.')
+          PYEOF
+
+      - name: Upload readable spreadsheet artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FINEX-database-readable-spreadsheet
+          path: artifacts/vietnam_stock_database_tong_hop_readable.xlsx
+          if-no-files-found: error
+          retention-days: 30
 
       # ==========================================
       # 6. Đồng bộ Supabase — ✅ batch 200 + retry + đổi client (hết ConnectionTerminated)
@@ -1042,47 +1107,40 @@ jobs:
           # CSV có thể được rút gọn để nằm dưới giới hạn GitHub. Hồ sơ doanh nghiệp
           # đầy đủ luôn còn trong Parquet; khôi phục tên/ngành trước khi gửi Supabase.
           profile_fields = {'Tên doanh nghiệp': 'company_name', 'Tên ngành': 'sector'}
-          # Do not keep the last ticker row: its profile can be blank while an earlier row is valid.
-          if 'Mã chứng khoán' not in df.columns:
-              raise RuntimeError('CSV thiếu cột Mã chứng khoán nên không thể nối hồ sơ.')
-          def clean_profile_text(series):
-              text = series.fillna('').astype(str).str.strip()
-              return text.mask(text.str.lower().isin({'nan','none','null','<na>'}), '')
-          tickers_for_profile = df['Mã chứng khoán'].fillna('').astype(str).str.strip().str.upper()
-          for field in profile_fields:
-              if field not in df.columns: df[field] = ''
-              df[field] = clean_profile_text(df[field])
-          parquet_path = 'data/vietnam_stock_database.parquet'
-          if df[list(profile_fields)].eq('').any().any() and os.path.exists(parquet_path):
-              import pyarrow.parquet as pq
-              schema = pq.read_schema(parquet_path).names
-              columns = ['Mã chứng khoán'] + [c for c in profile_fields if c in schema]
-              if 'Mã chứng khoán' not in schema:
-                  raise RuntimeError(f'Parquet thiếu khóa mã chứng khoán; schema={list(schema)}')
-              profile = pd.read_parquet(parquet_path, columns=columns, engine='pyarrow')
+          missing_profile_fields = [c for c in profile_fields if c not in df.columns]
+          blank_profile_fields = [
+              c for c in profile_fields if c in df.columns and df[c].fillna('').astype(str).str.strip().eq('').any()
+          ]
+          if missing_profile_fields or blank_profile_fields:
+              parquet_path = 'data/vietnam_stock_database.parquet'
+              if not os.path.exists(parquet_path):
+                  raise RuntimeError(
+                      'CSV gọn thiếu tên doanh nghiệp/ngành và không tìm thấy Parquet đầy đủ để bổ sung.'
+                  )
+              profile = pd.read_parquet(
+                  parquet_path,
+                  columns=['Mã chứng khoán', 'Tên doanh nghiệp', 'Tên ngành']
+              )
+              profile['Mã chứng khoán'] = profile['Mã chứng khoán'].astype(str).str.strip().str.upper()
+              profile = profile.dropna(subset=['Mã chứng khoán'])
+              profile = profile.drop_duplicates(subset=['Mã chứng khoán'], keep='last').set_index('Mã chứng khoán')
+              if 'Mã chứng khoán' not in df.columns:
+                  raise RuntimeError('CSV thiếu cột Mã chứng khoán nên không thể nối hồ sơ từ Parquet.')
+              tickers_for_profile = df['Mã chứng khoán'].astype(str).str.strip().str.upper()
               for field in profile_fields:
-                  if field not in profile.columns: profile[field] = ''
-                  profile[field] = clean_profile_text(profile[field])
-              profile['Mã chứng khoán'] = profile['Mã chứng khoán'].fillna('').astype(str).str.strip().str.upper()
-              profile = profile[profile['Mã chứng khoán'].ne('')]
-              agg = {field: (field, lambda s: next((x for x in s if str(x).strip()), '')) for field in profile_fields}
-              profile = profile.groupby('Mã chứng khoán', sort=False).agg(**agg)
-              for field in profile_fields:
-                  values = tickers_for_profile.map(profile[field])
-                  blank = df[field].eq('')
-                  df.loc[blank, field] = values.loc[blank].fillna('')
-          blank_ticker = tickers_for_profile.eq('')
-          if blank_ticker.any():
-              raise RuntimeError(f'CSV có {int(blank_ticker.sum())} dòng thiếu mã, không thể đồng bộ hồ sơ.')
-          for field in profile_fields:
-              blank = df[field].eq('')
-              fallback = ('Tên doanh nghiệp cần xác minh · ' + tickers_for_profile if field == 'Tên doanh nghiệp'
-                          else pd.Series('Ngành cần xác minh', index=df.index))
-              df.loc[blank, field] = fallback.loc[blank]
-          unresolved = {field: int(df[field].str.contains('cần xác minh', case=False, na=False).sum()) for field in profile_fields}
-          if any(unresolved.values()):
-              print(f'⚠️ Hồ sơ chưa có trong nguồn được gắn nhãn minh bạch: {unresolved}')
-          print('🧩 Hồ sơ khôi phục theo mã bằng giá trị không rỗng đầu tiên trong Parquet.')
+                  profile_values = tickers_for_profile.map(profile[field])
+                  if field not in df.columns:
+                      df[field] = profile_values
+                  else:
+                      blank = df[field].isna() | df[field].astype(str).str.strip().eq('')
+                      df.loc[blank, field] = profile_values.loc[blank]
+              still_missing = [
+                  c for c in profile_fields
+                  if c not in df.columns or df[c].isna().any() or df[c].astype(str).str.strip().eq('').any()
+              ]
+              if still_missing:
+                  raise RuntimeError(f'Không khôi phục đủ hồ sơ doanh nghiệp/ngành từ Parquet: {still_missing}')
+              print(f'🧩 Khôi phục {missing_profile_fields or blank_profile_fields} từ Parquet trước khi đồng bộ Supabase.')
           col_map = {
               'Mã chứng khoán': 'ticker', 'Tên doanh nghiệp': 'company_name', 'Tên ngành': 'sector',
               'Loại báo cáo': 'report_type', 'Loại kỳ': 'period_type', 'Năm': 'year',
@@ -1097,13 +1155,7 @@ jobs:
               'Số nguồn đối chiếu': 'source_count',
           }
           store_provenance = os.environ.get('SUPABASE_STORE_PROVENANCE', 'false').strip().lower() in ('1','true','yes','y')
-          # Keep deterministic duplicate-resolution metadata even when provenance
-          # columns are not being written to the database.
-          source_count = df['Số nguồn đối chiếu'] if 'Số nguồn đối chiếu' in df.columns else pd.Series(0, index=df.index)
-          df['_sync_source_count'] = pd.to_numeric(source_count, errors='coerce').fillna(0)
-          fetched = df['Thời điểm cào UTC'] if 'Thời điểm cào UTC' in df.columns else pd.Series('', index=df.index)
-          df['_sync_fetched_at'] = fetched.fillna('').astype(str).str.strip()
-          selected_columns = list(col_map) + ['_sync_source_count', '_sync_fetched_at']
+          selected_columns = list(col_map)
           if store_provenance:
               missing_provenance = [column for column in provenance_map if column not in df.columns]
               if missing_provenance:
@@ -1120,62 +1172,9 @@ jobs:
               if col in df.columns:
                   df[col] = df[col].astype(str).replace(['nan', 'NaN', 'None', ''], None)
 
-          # Supabase/Postgres rejects a single INSERT batch when its ON CONFLICT
-          # key appears more than once. Validate and deduplicate the complete
-          # upload frame before batching, so a collision cannot surface after
-          # hundreds of thousands of rows have already been sent.
-          UPSERT_KEYS = ['ticker', 'report_type', 'period_type', 'report_date', 'item_vn']
-          for column in UPSERT_KEYS:
-              df[column] = (df[column].astype('string').str.strip()
-                            .str.replace(r'\s+', ' ', regex=True))
-              missing_key = df[column].str.casefold().isin({'', 'nan', 'none', 'null', '<na>'})
-              df.loc[missing_key, column] = pd.NA
-          invalid_key = df[UPSERT_KEYS].isna().any(axis=1)
-          if invalid_key.any():
-              samples = df.loc[invalid_key, UPSERT_KEYS].head(5).to_dict('records')
-              raise RuntimeError(
-                  f'Không thể upsert {int(invalid_key.sum()):,} dòng thiếu một phần khóa {UPSERT_KEYS}; mẫu={samples}'
-              )
-
-          duplicates = df.duplicated(UPSERT_KEYS, keep=False)
-          duplicate_rows = int(duplicates.sum())
-          conflicting_keys = 0
-          if duplicate_rows:
-              dup = df.loc[duplicates].copy()
-              value_counts = dup.groupby(UPSERT_KEYS, dropna=False, sort=False)['value'].nunique(dropna=False)
-              conflicting_keys = int((value_counts > 1).sum())
-              # Keep the row backed by the most independent sources; break ties
-              # with the newest collection timestamp; stable order is final tie-break.
-              df['_sync_duplicate_conflict'] = False
-              if conflicting_keys:
-                  conflict_index = pd.MultiIndex.from_frame(value_counts[value_counts > 1].index.to_frame(index=False))
-                  row_index = pd.MultiIndex.from_frame(df[UPSERT_KEYS])
-                  df.loc[row_index.isin(conflict_index), '_sync_duplicate_conflict'] = True
-              df = df.sort_values(
-                  UPSERT_KEYS + ['_sync_source_count', '_sync_fetched_at'],
-                  ascending=[True] * len(UPSERT_KEYS) + [False, False],
-                  kind='stable', na_position='last'
-              )
-              df = df.drop_duplicates(UPSERT_KEYS, keep='first').copy()
-              resolved_conflicts = int(df['_sync_duplicate_conflict'].sum())
-              if resolved_conflicts:
-                  note = 'Trùng khóa upsert có giá trị khác; chọn bản ghi có nhiều nguồn đối chiếu nhất, rồi đến lần cào mới nhất'
-                  for audit_column in ('quality_status', 'source_crosscheck'):
-                      if audit_column in df.columns:
-                          current = df[audit_column].fillna('').astype(str).str.strip()
-                          df[audit_column] = current.where(current.eq(''), current + '; ') + note
-                  audit_sample = df.loc[df['_sync_duplicate_conflict'], UPSERT_KEYS + ['value', '_sync_source_count', '_sync_fetched_at']].head(5)
-                  print(f'⚠️ Đã phân giải {resolved_conflicts:,} khóa có giá trị khác nhau; mẫu được chọn: {audit_sample.to_dict("records")}')
-              print(f'🧹 Khử {duplicate_rows:,} dòng trùng khóa ({conflicting_keys:,} khóa có giá trị khác); còn {len(df):,} khóa duy nhất.')
-              df = df.drop(columns=['_sync_duplicate_conflict'], errors='ignore')
-
-          df = df.drop(columns=['_sync_source_count', '_sync_fetched_at'], errors='ignore')
-          # Final invariant: one row per exact PostgreSQL conflict key.
-          if df.duplicated(UPSERT_KEYS, keep=False).any():
-              raise RuntimeError('Còn khóa ON CONFLICT trùng sau bước khử trùng; dừng trước khi gửi batch.')
           records = df.to_dict('records')
           total = len(records)
-          print(f'📦 Chuẩn bị upsert {total:,} bản ghi với {len(UPSERT_KEYS)} trường khóa duy nhất...')
+          print(f'📦 Chuẩn bị upsert {total:,} bản ghi...')
 
           NET_KEYS = ('connectionterminated', 'connection', 'timeout', 'timed out', 'goaway',
                       'go away', 'server disconnected', 'protocolerror', 'eof', 'closed')
@@ -1245,8 +1244,6 @@ jobs:
         if: always()
         run: |
           echo "=============================================="
-          echo "  FINEX Pipeline v25.9 (120 HOSE, khử trùng theo phạm vi/đơn vị, đối chiếu nguồn)"
+          echo "  FINEX Pipeline v25.6 (120 mã HOSE, cổng dòng trống, GitHub → Hugging Face SHA-256)"
           echo "=============================================="
           ls -lh data/*.parquet data/*.csv 2>/dev/null || echo "⚠️ Không có file data"
-
-
